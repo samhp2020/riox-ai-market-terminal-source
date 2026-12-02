@@ -1,71 +1,43 @@
-# RioX AI Market Terminal
+# RioX AI Market Terminal — Private Source Repository
 
-**A desktop market-analysis and trading terminal by RioX.**
+**Repository:** `riox-ai-market-terminal-source`  
+**Product:** RioX AI Market Terminal  
+**Version:** V3.5.34  
+**Copyright:** Copyright © 2026 Kundan Krishan. All Rights Reserved.
 
-RioX AI Market Terminal is a software project created by **Kundan Krishan**. This repository is the public-facing home for project information, documentation, release notes, and official downloads.
+## Repository purpose
 
-> **Important:** This public repository is for documentation and releases. The complete source code is maintained separately in a private repository.
+This is the **private development/source repository** for RioX AI Market Terminal. It is intended for the owner's original project source, development assets, build configuration, internal documentation, and release preparation.
 
-## Official downloads
+This repository is not the public product download page. Keep this repository private.
 
-Download the application from the project's **GitHub Releases** page:
+## Owner
 
-- [RioX AI Market Terminal — Releases](https://github.com/samphp2020/riox-ai-market-terminal/releases)
+- **Copyright owner:** Kundan Krishan
+- **Contact:** KUNDANKRISHAN53@GMAIL.COM
 
-Always download releases from this official repository. Check the release notes for the version number, changes, and installation instructions.
+## Repository handling rules
 
-## Version
+- Keep repository visibility set to **Private**.
+- Do not publish source code, development files, credentials, API keys, access tokens, `.env` files, signing keys, or private configuration.
+- Keep secrets out of commits and Git history. If a secret was committed, revoke or rotate it; deleting the current file alone does not remove it from history.
+- Review files and build outputs before every commit.
+- Preserve the existing application architecture and functionality unless the owner explicitly authorizes changes.
+- Do not upload public installers here unless needed for internal testing.
 
-The current project version at the time this README was prepared is **V3.5.34**. Check the Releases page for the latest available build.
+## Product distribution
 
-## Broker connectivity
+The public-facing product information and end-user downloads belong in the separate public repository:
 
-The application is designed to work with broker integrations. **Zerodha Kite is the default broker integration** in the current project setup. Upstox may be available as an optional integration depending on the particular release.
+https://github.com/samhp2020/riox-ai-market-terminal
 
-Broker connectivity requires your own eligible broker account and credentials. You are responsible for keeping API keys, access tokens, passwords, and other credentials private. Never publish credentials in GitHub issues, screenshots, configuration files, or public repositories.
+Only approved release materials, user documentation, and distributable installers should be published there. Never copy this private source repository into the public repository.
 
-## Installation
+## Source-code status
 
-1. Open the [Releases page](https://github.com/samphp2020/riox-ai-market-terminal/releases).
-2. Select the release you want.
-3. Download the Windows package attached to that release.
-4. Read the included installation instructions before running the application.
-5. Configure broker connectivity using the instructions supplied with that release.
-
-If a release does not include a compiled Windows package, do not treat the source-code repository or a source archive as an installer.
-
-## Documentation
-
-Installation and usage documentation will be published in this repository as it becomes available.
-
-- [Installation Guide](INSTALLATION.md) — to be added.
-- [Release Notes](https://github.com/samphp2020/riox-ai-market-terminal/releases) — version-specific changes.
-
-## License and permitted use
-
-RioX AI Market Terminal's original materials are protected by copyright. The project is distributed under the **RioX Proprietary Software License** included in the `LICENSE` file in this repository.
-
-The permission granted by that license is limited to personal, non-commercial use. Commercial use, redistribution, modification, or other restricted activities require prior written permission, subject to the license terms.
-
-Third-party libraries, APIs, broker services, market data, and other external components remain subject to their own terms and licenses. The RioX license does not override those terms.
-
-For licensing enquiries or written permission:
-
-**Copyright owner:** Kundan Krishan  
-**Email:** KUNDANKRISHAN53@GMAIL.COM  
-**Governing law:** India
-
-## Risk notice
-
-This software is a technology tool and is not investment advice, a recommendation, or a guarantee of trading results. Financial markets involve risk, including the possibility of losing money. Verify information independently and make your own trading decisions. You are responsible for complying with applicable laws and the terms of your broker and data providers.
-
-## Support and contact
-
-For project-related questions, use the [GitHub Issues](https://github.com/samphp2020/riox-ai-market-terminal/issues) page or contact:
-
-**Kundan Krishan**  
-**KUNDANKRISHAN53@GMAIL.COM**
+This README documents the intended purpose and handling rules of this private repository. It does not certify that the complete application source is currently present. Verify the repository file list and upload the original project source from the owner's local backup before treating this repository as a complete source backup.
 
 ---
 
-**RioX — All Rights Reserved.**
+**RioX AI Market Terminal**  
+**Copyright © 2026 Kundan Krishan. All Rights Reserved.**
