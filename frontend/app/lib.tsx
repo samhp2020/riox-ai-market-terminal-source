@@ -29,7 +29,7 @@ export function useApi<T=any>(path:string|null,every=0){
       const j=await r.json();
       if(my===seq.current){setData(j);setError('')}
     }catch(e:any){
-      if(my===seq.current) setError(e?.message==='Failed to fetch'?'Backend is not reachable on localhost:8000. Start the backend and this page will recover on its own.':(e?.message||'Request failed'));
+      if(my===seq.current) setError(e?.message==='Failed to fetch'?'Backend is not reachable at this PC address on port 8000. Check that RioX is running and the devices are on the same LAN.':(e?.message||'Request failed'));
     }finally{ if(my===seq.current) setLoading(false) }
   },[path]);
   useEffect(()=>{

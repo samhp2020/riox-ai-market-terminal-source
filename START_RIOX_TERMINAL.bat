@@ -65,7 +65,7 @@ if not exist "backend\.venv\.installed" (
 REM ---------------------------------------------------------------
 REM Install frontend packages automatically on first run
 REM ---------------------------------------------------------------
-if not exist "frontend\node_modules" (
+if not exist "frontend\node_modules\lightweight-charts" (
   echo [3/4] Installing frontend packages. This may take a few minutes...
   cd /d "%~dp0frontend"
   call npm install
@@ -87,11 +87,11 @@ REM ---------------------------------------------------------------
 echo [4/4] Starting RioX Terminal...
 echo.
 
-start "RioX Terminal - Backend" cmd /k "cd /d "%~dp0backend" && .venv\Scripts\python.exe -m uvicorn app.main:app --reload --port 8000"
+start "RioX Terminal - Backend" cmd /k "cd /d "%~dp0backend" && .venv\Scripts\python.exe -m uvicorn app.main:app --host 0.0.0.0 --port 8000"
 
 timeout /t 3 /nobreak >nul
 
-start "RioX Terminal - Frontend" cmd /k "cd /d "%~dp0frontend" && npm run dev"
+start "RioX Terminal - Frontend" cmd /k "cd /d "%~dp0frontend" && npm run dev -- --hostname 0.0.0.0"
 
 echo Waiting for Next.js to start...
 timeout /t 8 /nobreak >nul
@@ -99,7 +99,15 @@ start "" "http://localhost:3000"
 
 echo.
 echo ===============================================================
-echo RioX Terminal is starting.
+echo RioX Terminal is starting with FULL PRIVATE LAN access.
+echo.
+echo Local:  http://localhost:3000
+echo LAN:    http://YOUR-PC-LAN-IP:3000
+echo.
+echo To find your PC LAN IP, run IPCONFIG and use the IPv4 address
+ echo of your Wi-Fi or Ethernet adapter (usually 192.168.x.x).
+echo On first use, run INSTALL_LAN_FIREWALL_ADMIN.bat as Administrator.
+echo Keep devices on the same trusted Wi-Fi/LAN. Do NOT port-forward these ports.
 echo.
 echo You can close this launcher window.
 echo Keep the Backend and Frontend windows running while using it.

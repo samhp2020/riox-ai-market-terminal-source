@@ -1,4 +1,5 @@
 import os, re, json, html, threading, time, math, statistics, base64
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from email.utils import parsedate_to_datetime
 from datetime import datetime, timezone, timedelta
@@ -32,7 +33,16 @@ ENV = BASE / '.env'
 load_dotenv(ENV)
 
 app = FastAPI(title='RioX Terminal', version='2.5.0')
-app.add_middleware(CORSMiddleware, allow_origins=['http://localhost:3000','http://127.0.0.1:3000'], allow_credentials=False, allow_methods=['*'], allow_headers=['*'])
+# Allow local access plus private-LAN hostnames/IPs on the Next.js frontend port.
+# The server is still intended for trusted private networks only (not internet exposure).
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=['http://localhost:3000', 'http://127.0.0.1:3000'],
+    allow_origin_regex=r'^https?://(localhost|127\.0\.0\.1|10(?:\.\d{1,3}){3}|192\.168(?:\.\d{1,3}){2}|172\.(?:1[6-9]|2\d|3[01])(?:\.\d{1,3}){2}|[a-zA-Z0-9-]+)(:3000)$',
+    allow_credentials=False,
+    allow_methods=['*'],
+    allow_headers=['*'],
+)
 
 # ---------------- state ----------------
 lock = threading.RLock()
@@ -91,6 +101,88 @@ CORE_STOCKS = NIFTY50_CORE | NIFTYBANK_CORE
 CORE_INDEX_GROUPS = {'NIFTY 50':'NIFTY 50','NIFTY BANK':'NIFTY BANK'}
 inst_lock = threading.Lock()
 IST = timezone(timedelta(hours=5,minutes=30))
+
+second_bars: dict[str, deque] = {}
+second_vol_prev: dict[str, float] = {}
+
+def _record_second_bar(stream_key:str, price:Any, cum_vol:Any=None):
+    px=safe_num(price)
+    if px is None: return
+    sec_ts=int(time.time())
+    dq=second_bars.get(stream_key)
+    if dq is None:
+        dq=deque(maxlen=3600)
+        second_bars[stream_key]=dq
+    v_delta=0.0
+    if cum_vol is not None:
+        cv=safe_num(cum_vol)
+        if cv is not None:
+            prev_cv=second_vol_prev.get(stream_key)
+            if prev_cv is not None and cv>=prev_cv:
+                v_delta=cv-prev_cv
+            second_vol_prev[stream_key]=cv
+    if dq and dq[-1]['ts']==sec_ts:
+        bar=dq[-1]
+        bar['high']=max(bar['high'],px)
+        bar['low']=min(bar['low'],px)
+        bar['close']=px
+        bar['volume']+=v_delta
+    else:
+        dq.append({'ts':sec_ts,'open':px,'high':px,'low':px,'close':px,'volume':v_delta})
+
+def _build_second_candles(stream_key:str, step_sec:int, live_price:Any=None):
+    step=max(1,int(step_sec))
+    with lock:
+        raw=list(second_bars.get(stream_key) or [])
+    buckets={}
+    for b in raw:
+        bts=(int(b['ts'])//step)*step
+        cur=buckets.get(bts)
+        if cur is None:
+            buckets[bts]={'ts':bts,'open':b['open'],'high':b['high'],'low':b['low'],'close':b['close'],'volume':b['volume']}
+        else:
+            cur['high']=max(cur['high'],b['high'])
+            cur['low']=min(cur['low'],b['low'])
+            cur['close']=b['close']
+            cur['volume']+=b['volume']
+    lp=safe_num(live_price)
+    if lp is not None:
+        now_bts=(int(time.time())//step)*step
+        if now_bts in buckets:
+            cur=buckets[now_bts]
+            cur['high']=max(cur['high'],lp)
+            cur['low']=min(cur['low'],lp)
+            cur['close']=lp
+        elif not buckets:
+            buckets[now_bts]={'ts':now_bts,'open':lp,'high':lp,'low':lp,'close':lp,'volume':0.0}
+    out=[]
+    for bts in sorted(buckets.keys()):
+        cur=buckets[bts]
+        out.append({'date':datetime.fromtimestamp(bts,IST).isoformat(),'open':cur['open'],'high':cur['high'],'low':cur['low'],'close':cur['close'],'volume':round(cur['volume'],2)})
+    if out:
+        out[-1]['live']=True
+    return out
+
+def _aggregate_hourly(rows:list[dict], factor:int)->list[dict]:
+    if factor<=1 or not rows: return rows
+    grouped=[]
+    by_day={}
+    for r in rows:
+        day=str(r.get('date') or '')[:10]
+        by_day.setdefault(day,[]).append(r)
+    for day in sorted(by_day.keys()):
+        day_rows=by_day[day]
+        for i in range(0,len(day_rows),factor):
+            chunk=day_rows[i:i+factor]
+            grouped.append({
+                'date':chunk[0]['date'],
+                'open':chunk[0]['open'],
+                'high':max(float(x.get('high') or x['open']) for x in chunk),
+                'low':min(float(x.get('low') or x['open']) for x in chunk),
+                'close':chunk[-1]['close'],
+                'volume':sum(float(x.get('volume') or 0) for x in chunk),
+            })
+    return grouped
 
 # cache: key -> (expiry, data)
 cache: dict[str,tuple[float,Any]] = {}
@@ -319,7 +411,9 @@ def start_upstox_stream():
                 with lock:
                     for key,feed in feeds.items():
                         x=normalize_upstox_feed(key,feed)
-                        if x: upstox_market_state[key]=x
+                        if x:
+                            upstox_market_state[key]=x
+                            _record_second_bar(f'upstox:{key}', x.get('last_price'), x.get('volume'))
                     last_tick=iso()
                 upstox_provider.update({'mode':'LIVE','source':'UPSTOX V3 WEBSOCKET','connected':True,'last_update':last_tick,'subscribed_instruments':len(keys)})
             except Exception as e:
@@ -460,6 +554,7 @@ def start_kite_stream():
             with lock:
                 for t in ticks:
                     x=normalize_tick(t); market_state[x['instrument_token']]=x
+                    _record_second_bar(f"kite:{x['instrument_token']}", x.get('last_price'), x.get('volume'))
                 last_tick=iso(); provider.update({'mode':'LIVE','connected':True,'last_update':last_tick,'subscribed_instruments':len(kite_subscribed),'loaded_instruments':len(kite_all)})
             evaluate_alerts()
         def on_close(ws,code,reason): provider.update({'connected':False,'mode':'DISCONNECTED','error':str(reason)})
@@ -855,34 +950,60 @@ def quote(symbol:str):
 @app.get('/api/chart/{symbol}')
 def chart(symbol:str, interval:str='5minute', days:int=5):
     try:
+        sec_map={'1second':1,'5second':5,'10second':10,'15second':15,'30second':30}
         if active_broker()=='upstox':
             r=find_instrument(symbol)
             if not r: return {'mode':'ERROR','error':f'Instrument not found: {symbol}. Connect Upstox so instruments can load.','candles':[]}
-            key=str(r.get('instrument_key')); nowd=datetime.now(IST).date(); endd=nowd; days=max(1,min(days,3650))
-            mapping={'minute':('minutes','1'),'3minute':('minutes','3'),'5minute':('minutes','5'),'10minute':('minutes','10'),'15minute':('minutes','15'),'30minute':('minutes','30'),'60minute':('hours','1'),'day':('days','1'),'week':('weeks','1'),'month':('months','1')}
+            key=str(r.get('instrument_key'))
+            live=upstox_market_state.get(key); live_ltp=safe_num(live.get('last_price')) if live else None
+            if interval in sec_map:
+                candles=_build_second_candles(f'upstox:{key}', sec_map[interval], live_ltp)
+                return {'mode':'LIVE' if candles else 'WAITING','symbol':symbol,'interval':interval,'candles':candles,'live_price':live_ltp,'live_change':live.get('change') if live else None,'source':'UPSTOX LIVE TICKS (SECONDS)','instrument_token':key,'instrument_key':key}
+            nowd=datetime.now(IST).date(); endd=nowd; days=max(1,min(days,3650))
+            mapping={'minute':('minutes','1'),'3minute':('minutes','3'),'5minute':('minutes','5'),'10minute':('minutes','10'),'15minute':('minutes','15'),'30minute':('minutes','30'),'60minute':('hours','1'),'1hour':('hours','1'),'2hour':('hours','2'),'4hour':('hours','4'),'day':('days','1'),'week':('weeks','1'),'month':('months','1')}
             if interval not in mapping: return {'mode':'ERROR','error':f'Unsupported interval: {interval}'}
             unit,ival=mapping[interval]
-            # Upstox V3 limits minute history to a month; daily history can go back decades.
+            # Upstox V3 limits minute/hour history to a month; daily history can go back decades.
             span=min(days,30) if unit in ('minutes','hours') else days
             fromd=endd-timedelta(days=span)
             url=f'https://api.upstox.com/v3/historical-candle/{urlquote(key,safe="")}/{unit}/{ival}/{endd.isoformat()}/{fromd.isoformat()}'
             rr=requests.get(url,headers=upstox_headers(),timeout=12); rr.raise_for_status(); candles_raw=(rr.json().get('data') or {}).get('candles') or []
-            candles=[]
-            for c in candles_raw:
-                if len(c)>=6: candles.append({'date':str(c[0]),'open':safe_num(c[1]),'high':safe_num(c[2]),'low':safe_num(c[3]),'close':safe_num(c[4]),'volume':c[5],'oi':c[6] if len(c)>6 else None})
-            live=upstox_market_state.get(key); live_ltp=safe_num(live.get('last_price')) if live else None
+            by_date={}
+            def _ingest_upstox(rows_raw):
+                for c in rows_raw or []:
+                    if len(c)>=6:
+                        dt=str(c[0])
+                        by_date[dt]={'date':dt,'open':safe_num(c[1]),'high':safe_num(c[2]),'low':safe_num(c[3]),'close':safe_num(c[4]),'volume':c[5],'oi':c[6] if len(c)>6 else None}
+            _ingest_upstox(candles_raw)
+            if unit in ('minutes','hours','days'):
+                try:
+                    iurl=f'https://api.upstox.com/v3/historical-candle/intraday/{urlquote(key,safe="")}/{unit}/{ival}'
+                    ir=requests.get(iurl,headers=upstox_headers(),timeout=8)
+                    if ir.ok: _ingest_upstox((ir.json().get('data') or {}).get('candles') or [])
+                except Exception:
+                    pass
+            candles=[by_date[k] for k in sorted(by_date.keys())]
             if live_ltp is not None and candles:
                 last=dict(candles[-1]); last['close']=live_ltp; last['high']=max(float(last.get('high') or live_ltp),live_ltp); last['low']=min(float(last.get('low') or live_ltp),live_ltp); last['live']=True; candles[-1]=last
             return {'mode':'LIVE' if candles else 'WAITING','symbol':symbol,'interval':interval,'candles':candles,'live_price':live_ltp,'live_change':live.get('change') if live else None,'source':'UPSTOX V3 HISTORICAL + LIVE','instrument_token':key,'instrument_key':key}
-        allowed={'minute','3minute','5minute','10minute','15minute','30minute','60minute','day','week','month'}
+        hour_factors={'1hour':1,'2hour':2,'4hour':4}
+        allowed={'minute','3minute','5minute','10minute','15minute','30minute','60minute','1hour','2hour','4hour','day','week','month'} | set(sec_map.keys())
         if interval not in allowed: return {'mode':'ERROR','error':f'Unsupported interval: {interval}'}
         r=find_instrument(symbol)
         if not r: return {'mode':'ERROR','error':f'Instrument not found: {symbol}. Connect Kite so instruments can load.','candles':[]}
-        tok=int(r['instrument_token']); ttl=8 if interval in ('minute','3minute','5minute','10minute','15minute') else (20 if interval in ('30minute','60minute') else 60); ck=f'chart:{tok}:{interval}:{days}'; hit=cache_get(ck); rows=list(hit.get('candles') or []) if isinstance(hit,dict) else None
+        tok=int(r['instrument_token'])
+        live=market_state.get(tok); live_ltp=safe_num(live.get('last_price')) if live else None; live_vol=live.get('volume') if live else None
+        if interval in sec_map:
+            candles=_build_second_candles(f'kite:{tok}', sec_map[interval], live_ltp)
+            return {'mode':'LIVE' if candles else ('WAITING' if not kite_access_token else 'PARTIAL'),'symbol':symbol,'interval':interval,'candles':candles,'live_price':live_ltp,'live_change':live.get('change') if live else None,'source':'KITE LIVE TICKS (SECONDS)','instrument_token':tok}
+        kite_interval='60minute' if interval in hour_factors else interval
+        ttl=8 if kite_interval in ('minute','3minute','5minute','10minute','15minute') else (20 if kite_interval in ('30minute','60minute') else 60); ck=f'chart:{tok}:{kite_interval}:{days}'; hit=cache_get(ck); rows=list(hit.get('candles') or []) if isinstance(hit,dict) else None
         if rows is None:
             if not kite_access_token: return {'mode':'OFFLINE','error':'Kite is not connected. Click CONNECT KITE first.','symbol':symbol,'interval':interval,'candles':[]}
-            end=now(); start=end-timedelta(days=max(1,min(days,2000))); rows=require_kite().historical_data(tok,start,end,interval,continuous=False,oi=r.get('exchange') in ('NFO','MCX','CDS')); rows=[{**c,'date':str(c.get('date').isoformat() if hasattr(c.get('date'),'isoformat') else c.get('date'))} for c in rows or []]; cache_put(ck,{'mode':'LIVE','symbol':symbol,'interval':interval,'candles':rows},ttl)
-        live=market_state.get(tok); live_ltp=safe_num(live.get('last_price')) if live else None; live_vol=live.get('volume') if live else None; candles=list(rows or [])
+            end=now(); start=end-timedelta(days=max(1,min(days,2000))); rows=require_kite().historical_data(tok,start,end,kite_interval,continuous=False,oi=r.get('exchange') in ('NFO','MCX','CDS')); rows=[{**c,'date':str(c.get('date').isoformat() if hasattr(c.get('date'),'isoformat') else c.get('date'))} for c in rows or []]; rows.sort(key=lambda x:str(x.get('date') or '')); cache_put(ck,{'mode':'LIVE','symbol':symbol,'interval':kite_interval,'candles':rows},ttl)
+        candles=sorted(list(rows or []),key=lambda x:str(x.get('date') or ''))
+        if interval in hour_factors and hour_factors[interval]>1:
+            candles=_aggregate_hourly(candles, hour_factors[interval])
         if live_ltp is not None and candles:
             last=dict(candles[-1]); last['close']=live_ltp; last['high']=max(float(last.get('high') or live_ltp),live_ltp); last['low']=min(float(last.get('low') or live_ltp),live_ltp); last['volume']=live_vol if live_vol is not None else last.get('volume'); last['live']=True; candles[-1]=last
         return {'mode':'LIVE' if candles else ('WAITING' if not kite_access_token else 'PARTIAL'),'symbol':symbol,'interval':interval,'candles':candles,'live_price':live_ltp,'live_change':live.get('change') if live else None,'source':'KITE HISTORICAL + LIVE TICK' if live_ltp is not None else 'KITE HISTORICAL','instrument_token':tok}

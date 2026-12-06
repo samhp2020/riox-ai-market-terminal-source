@@ -40,6 +40,20 @@ npm --version
 
 If the browser does not open automatically, visit `http://localhost:3000` manually.
 
+## Access RioX from other devices on your LAN
+
+1. Start RioX on the Windows host PC.
+2. Run `ipconfig` on the host and note the IPv4 address for its active Wi-Fi/Ethernet adapter.
+3. Run `INSTALL_LAN_FIREWALL_ADMIN.bat` as Administrator once to allow the app through
+   Windows Firewall on **Private** networks only.
+4. From another device on the same trusted network, open `http://<HOST-PC-IP>:3000`.
+5. The host PC must remain on and RioX's backend/frontend windows must remain running.
+
+Do not use router port forwarding or expose ports 3000/8000 to the internet. For broker
+OAuth on a second device, register the host LAN callback URL with the broker, e.g.
+`http://<HOST-PC-IP>:8000/api/kite/callback`, and configure the exact same redirect URI.
+A stable/reserved LAN IP is recommended.
+
 ## Connect Zerodha Kite (default)
 
 1. Open the Kite developer console and create/configure your Kite Connect app.

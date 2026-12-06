@@ -1,7 +1,7 @@
 'use client';
 import {useEffect,useState} from 'react';
-import {useApi,useLiveMarkets,Panel,Badge,Chg,Empty,Problem,Stat,Kv,Loading,num,int,pct,signed,inr,compact,dir,ago} from './lib';
-import {CandleChart,RangeBar} from './charts';
+import {API,useApi,useLiveMarkets,Panel,Badge,Chg,Empty,Problem,Stat,Kv,Loading,num,int,pct,signed,inr,compact,dir,ago} from './lib';
+import {CandleChart,TradingViewWidget,RangeBar} from './charts';
 
 type Open={open:(s:string)=>void};
 
@@ -175,20 +175,39 @@ function Row({x,open}:{x:any;open:(s:string)=>void}){
 }
 
 /* ================= MARKETS ================= */
-const RANGES:Record<string,{interval:string;days:number;intraday:boolean}>={
-  '1D':{interval:'minute',days:5,intraday:true},'5D':{interval:'5minute',days:8,intraday:true},'1M':{interval:'30minute',days:35,intraday:true},
-  '6M':{interval:'day',days:185,intraday:false},'1Y':{interval:'day',days:370,intraday:false},'5Y':{interval:'day',days:1830,intraday:false}};
+const RANGES:Record<string,{interval:string;days:number;intraday:boolean;seconds?:boolean;poll:number}>={
+  '1s':{interval:'1second',days:1,intraday:true,seconds:true,poll:1000},
+  '5s':{interval:'5second',days:1,intraday:true,seconds:true,poll:1000},
+  '15s':{interval:'15second',days:1,intraday:true,seconds:true,poll:1000},
+  '30s':{interval:'30second',days:1,intraday:true,seconds:true,poll:1000},
+  '1m':{interval:'minute',days:2,intraday:true,poll:5000},
+  '3m':{interval:'3minute',days:4,intraday:true,poll:5000},
+  '5m':{interval:'5minute',days:7,intraday:true,poll:5000},
+  '15m':{interval:'15minute',days:15,intraday:true,poll:5000},
+  '30m':{interval:'30minute',days:30,intraday:true,poll:5000},
+  '1H':{interval:'60minute',days:45,intraday:true,poll:15000},
+  '2H':{interval:'2hour',days:75,intraday:true,poll:15000},
+  '4H':{interval:'4hour',days:120,intraday:true,poll:15000},
+  '1D':{interval:'day',days:365,intraday:false,poll:60000},
+  '1W':{interval:'week',days:1825,intraday:false,poll:60000},
+};
 
 export function Markets({symbol,open}:{symbol:string;open:(s:string)=>void}){
-  const [q,setQ]=useState(''),[dq,setDq]=useState(''),[range,setRange]=useState('1D');
+  const [q,setQ]=useState(''),[dq,setDq]=useState(''),[range,setRange]=useState('5m');
+  const [chartView,setChartView]=useState<'broker'|'tv'>('broker');
+  useEffect(()=>{
+    if(typeof window!=='undefined'&&localStorage.getItem('amt_market_chart_view')==='tv') setChartView('tv');
+  },[]);
+  const switchChartView=(v:'broker'|'tv')=>{
+    setChartView(v);
+    if(typeof window!=='undefined') localStorage.setItem('amt_market_chart_view',v);
+  };
   const live=useLiveMarkets();
   useEffect(()=>{const t=setTimeout(()=>setDq(q),250);return()=>clearTimeout(t)},[q]);
   const list=useApi(`/api/market/instruments?q=${encodeURIComponent(dq)}&limit=60`);
-  const sym=symbol||'NIFTY 50',R=RANGES[range];
+  const sym=symbol||'NIFTY 50',R=RANGES[range]||RANGES['5m'];
   const quote=useApi(`/api/quote/${encodeURIComponent(sym)}`,1500);
-  // Intraday charts poll every 5s so last candle stays live; daily+ every 60s
-  const chartPoll=R.intraday?5000:60000;
-  const ch=useApi(`/api/chart/${encodeURIComponent(sym)}?interval=${R.interval}&days=${R.days}`,chartPoll);
+  const ch=useApi(`/api/chart/${encodeURIComponent(sym)}?interval=${R.interval}&days=${R.days}`,R.poll);
   const apiQt=quote.data?.quote;
   const liveQt=(live.items||[]).find((x:any)=>x.symbol===sym || x.symbol===sym.replace(' ',''));
   const liveLtp=liveQt?.value!=null?Number(liveQt.value):(ch.data?.live_price!=null?Number(ch.data.live_price):null);
@@ -196,10 +215,6 @@ export function Markets({symbol,open}:{symbol:string;open:(s:string)=>void}){
   const qt=liveLtp!=null?{...(apiQt||{}),last_price:liveLtp,change:liveChg}:apiQt;
   // Build candles + merge live LTP into last forming candle
   let candles:any[]=ch.data?.candles||[];
-  if(range==='1D'&&candles.length){
-    const lastDay=String(candles[candles.length-1].date).slice(0,10);
-    candles=candles.filter(c=>String(c.date).slice(0,10)===lastDay);
-  }
   if(liveLtp!=null&&candles.length){
     const last={...candles[candles.length-1]};
     last.close=liveLtp;
@@ -211,10 +226,10 @@ export function Markets({symbol,open}:{symbol:string;open:(s:string)=>void}){
   const oh=qt?.ohlc||apiQt?.ohlc||{},meta=(list.data?.results||[]).find((r:any)=>r.tradingsymbol===sym);
   useEffect(()=>{
     const tok=meta?.instrument_token||ch.data?.instrument_token;
-    if(tok) fetch('http://localhost:8000/api/market/subscribe',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({instrument_tokens:[tok]})}).catch(()=>{});
+    if(tok) fetch(`${API}/api/market/subscribe`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({instrument_tokens:[tok]})}).catch(()=>{});
   },[meta?.instrument_token,ch.data?.instrument_token]);
   const err=quote.data?.error||ch.data?.error||quote.error||ch.error;
-  const chartMode=ch.data?.source||'';
+  const chartMode=chartView==='tv'?'TRADINGVIEW WIDGET':(ch.data?.source||'');
   return <div className="split">
     <Panel title="Find a major instrument" right={list.data?`${list.data.matched} matches`:''} className="side">
       <div className="muted" style={{marginBottom:8}}>Universe: NIFTY 50 + NIFTY BANK</div><input className="input" autoFocus placeholder="RELIANCE, NIFTY, HDFCBANK…" value={q} onChange={e=>setQ(e.target.value)}/>
@@ -224,10 +239,23 @@ export function Markets({symbol,open}:{symbol:string;open:(s:string)=>void}){
     <div className="stack">
       <Panel title={sym} right={<>{liveLtp!=null?<Badge mode="LIVE"/>:ch.data?<Badge mode={ch.data.mode}/>:null}{chartMode?<small className="muted" style={{marginLeft:6}}>{chartMode}</small>:null}</>}>
         <div className="quote"><strong>{num(qt?.last_price)}</strong><span className={`chg ${dir(qt?.change)}`}>{qt?.change_abs!=null?signed(qt.change_abs):(qt?.last_price!=null&&oh.close!=null?signed(Number(qt.last_price)-Number(oh.close)):'—')} <small>({pct(qt?.change)})</small></span></div>
-        <div className="seg">{Object.keys(RANGES).map(k=><button key={k} className={k===range?'on':''} onClick={()=>setRange(k)}>{k}</button>)}</div>
-        <Problem error={err}/>
-        {ch.loading&&!ch.data?<Loading what="chart"/>:<CandleChart candles={candles} intraday={R.intraday} livePrice={liveLtp}/>}
-        {!ch.loading&&!candles.length&&!err&&<Empty>No candles yet. If market is closed, try 5D/1M. If open, wait a few seconds for Kite historical + live tick.</Empty>}
+        <div className="chart-toolbar">
+          <div className="seg chart-tf-seg">{Object.keys(RANGES).map(k=><button key={k} className={k===range?'on':''} onClick={()=>setRange(k)}>{k}</button>)}</div>
+          <div className="chart-mode-group">
+            <div className="seg">
+              <button className={chartView==='broker'?'on':''} onClick={()=>switchChartView('broker')} title="TradingView Lightweight Charts powered by your live broker data">Broker Live</button>
+              <button className={chartView==='tv'?'on':''} onClick={()=>switchChartView('tv')} title="Full TradingView Advanced Chart Widget with indicators & drawing tools">TradingView</button>
+            </div>
+            <a className="btn nse-chart-btn" href="https://charting.nseindia.in/" target="_blank" rel="noopener noreferrer" title="NSE India blocks iframe embedding (X-Frame-Options: DENY) — opens charting.nseindia.in in a new tab">NSE Chart ↗</a>
+          </div>
+        </div>
+        {chartView==='broker'?<>
+          <Problem error={err}/>
+          {ch.loading&&!ch.data?<Loading what="chart"/>:(candles.length?<CandleChart candles={candles} intraday={R.intraday} showSeconds={Boolean(R.seconds)} height={380} livePrice={liveLtp}/>:(!err&&<Empty>{R.seconds?'Waiting for live broker ticks to build seconds candles (keep Markets open during live session).':'No candles yet. If market is closed, try 1D/1W — or switch to TradingView above.'}</Empty>))}
+        </>:<>
+          <TradingViewWidget symbol={sym} exchange={meta?.exchange} intervalRange={range} height={420}/>
+          <small className="muted">TradingView public chart ({sym}). For exact broker ticks &amp; F&amp;O contracts use <b>Broker Live</b>; use <b>NSE Chart ↗</b> to open NSE&apos;s official charting portal in a new tab.</small>
+        </>}
       </Panel>
       <Panel title="Quote details">
         <div className="stats6"><Stat label="Open" value={num(oh.open)}/><Stat label="High" value={num(oh.high)}/><Stat label="Low" value={num(oh.low)}/><Stat label="Prev close" value={num(oh.close)}/>

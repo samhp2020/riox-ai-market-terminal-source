@@ -482,7 +482,7 @@ export default function Home(){
   const status=down?{c:'bad',t:'Backend offline'}:(broker==='kite'?(streaming?{c:'ok',t:'Kite live'}:s?.needs_login?{c:'warn',t:'Kite session expired'}:{c:'warn',t:'Kite not connected'}):(s?.stream_connected?{c:'ok',t:'Upstox live'}:s?.connected?{c:'warn',t:'Upstox connected'}:{c:'warn',t:'Upstox not connected'}));
   return <main>
     <header>
-      <div className="brand">RIO<span>X</span> TERMINAL<small className="brand-by">by {CREDIT.name}</small></div>
+      <div className="brand">RIO<span>X</span> TERMINAL</div>
       <button className="btn about-btn" onClick={()=>setAbout(true)} title={`About ${CREDIT.name}`} aria-label={`About ${CREDIT.name}`}>ⓘ ABOUT</button>
       <button className="search" onClick={()=>setPalette(true)}><span>Search symbol, company or tab…</span><kbd>Ctrl K</kbd></button>
       <PositionsStrip open={open} goPortfolio={()=>setTab('Portfolio')}/>
