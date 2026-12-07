@@ -5,8 +5,7 @@
 This is the RioX AI Market Terminal source distribution for Windows. It includes the
 frontend, backend, launch/stop scripts, and the V3.5.34 changelog.
 
-**Default broker:** Zerodha Kite. Upstox integration is also retained as an optional
-second broker; users can select one active broker in the application.
+**Broker:** Zerodha Kite Connect.
 
 ## Requirements
 
@@ -68,16 +67,6 @@ A stable/reserved LAN IP is recommended.
 The backend sample configuration is `backend/.env.example`. The launcher/application
 uses local configuration; never publish your real `.env` file, API secret, access token,
 or other credentials.
-
-## Optional Upstox connection
-
-Upstox integration remains in this build as an optional broker. To use it, configure
-your own Upstox developer app and callback URL:
-
-`http://localhost:8000/api/upstox/callback`
-
-Select Upstox as the active broker in the application. Kite is the default unless the
-user explicitly selects Upstox.
 
 ## Optional AI and news integrations
 

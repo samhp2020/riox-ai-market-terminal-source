@@ -63,7 +63,7 @@ export function Command({open}:Open){
 }
 /* ================= INDEX WEIGHTAGE + BREADTH ================= */
 const BANK_WEIGHTS:Record<string,number>={HDFCBANK:18.37,ICICIBANK:13.55,AXISBANK:10.02,SBIN:9.93,KOTAKBANK:9.67,FEDERALBNK:6.27,INDUSINDBK:5.35,AUBANK:4.97,BANKBARODA:4.34,IDFCFIRSTB:4.12,CANBK:3.80,PNB:3.70,UNIONBANK:3.20,YESBANK:2.71};
-const NIFTY_WEIGHTS:Record<string,number>={HDFCBANK:12.8,ICICIBANK:8.4,RELIANCE:8.1,INFY:5.9,BHARTIARTL:4.7,LT:4.2,TCS:3.8,ITC:3.4,SBIN:3.2,AXISBANK:3.0,KOTAKBANK:2.9,'M&M':2.6,BAJFINANCE:2.4,HINDUNILVR:2.2,ETERNAL:1.9};
+const NIFTY_WEIGHTS:Record<string,number>={HDFCBANK:12.8,ICICIBANK:8.4,RELIANCE:8.1,INFY:5.9,BHARTIARTL:4.7,LT:4.2,TCS:3.8,ITC:3.4,SBIN:3.2,AXISBANK:3.0,KOTAKBANK:2.9,'M&M':2.6,BAJFINANCE:2.4,HINDUNILVR:2.2,ETERNAL:1.9,SUNPHARMA:1.8};
 const NIFTY50_CONSTITUENTS=['ADANIENT','ADANIPORTS','APOLLOHOSP','ASIANPAINT','AXISBANK','BAJAJ-AUTO','BAJAJFINSV','BAJFINANCE','BEL','BHARTIARTL','CIPLA','COALINDIA','DRREDDY','EICHERMOT','ETERNAL','GRASIM','HCLTECH','HDFCBANK','HDFCLIFE','HEROMOTOCO','HINDALCO','HINDUNILVR','ICICIBANK','INDUSINDBK','INFY','ITC','JIOFIN','JSWSTEEL','KOTAKBANK','LT','M&M','MARUTI','NESTLEIND','NTPC','ONGC','POWERGRID','RELIANCE','SBILIFE','SBIN','SHRIRAMFIN','SUNPHARMA','TATACONSUM','TATAMOTORS','TATASTEEL','TCS','TECHM','TITAN','TRENT','ULTRACEMCO','WIPRO'];
 function IndexBreadthPanel({title,weights,liveStocks,open,breadthSymbols}:{title:string;weights:Record<string,number>;liveStocks:any[];open:(s:string)=>void;breadthSymbols?:string[]}){
   const findTick=(symbol:string)=>liveStocks.find((x:any)=>String(x.symbol||x.tradingsymbol||'').replace(/\s/g,'').toUpperCase()===symbol.replace(/\s/g,'').toUpperCase());
@@ -83,6 +83,153 @@ export function IndexBreadth({open}:Open){
   const live=useLiveMarkets();
   const liveStocks=(live.items||[]).filter((x:any)=>x.kind==='STOCK');
   return <div className="stack index-breadth-page"><div className="page-head"><div><h1>Index Weightage & Market Breadth</h1><p className="muted">Bank Nifty and Nifty 50 constituents, live price changes and separate breadth.</p></div><Badge mode={liveStocks.length?'LIVE':'WAITING'}/></div><div className="grid2 index-breadth-grid"><IndexBreadthPanel title="Bank Nifty · Top stocks by weightage" weights={BANK_WEIGHTS} liveStocks={liveStocks} open={open}/><IndexBreadthPanel title="NIFTY 50 · Top stocks by weightage" weights={NIFTY_WEIGHTS} breadthSymbols={NIFTY50_CONSTITUENTS} liveStocks={liveStocks} open={open}/></div></div>;
+}
+
+/* ================= WEIGHTAGE MULTI-CHART WALL ================= */
+const WALL_RANGES:Record<string,{interval:string;days:number;intraday:boolean;seconds?:boolean;poll:number}>={
+  '5s':{interval:'5second',days:1,intraday:true,seconds:true,poll:2000},
+  '15s':{interval:'15second',days:1,intraday:true,seconds:true,poll:2000},
+  '1m':{interval:'minute',days:2,intraday:true,poll:10000},
+  '5m':{interval:'5minute',days:5,intraday:true,poll:10000},
+  '15m':{interval:'15minute',days:12,intraday:true,poll:15000},
+  '30m':{interval:'30minute',days:20,intraday:true,poll:20000},
+  '1H':{interval:'60minute',days:40,intraday:true,poll:30000},
+  '1D':{interval:'day',days:220,intraday:false,poll:60000},
+};
+
+export function WeightCharts({open}:Open){
+  const [index,setIndex]=useState<'BANKNIFTY'|'NIFTY50'>('BANKNIFTY');
+  const [range,setRange]=useState('5m');
+  const [cols,setCols]=useState<2|3|4>(4);
+  const [ema20,setEma20]=useState(false);
+  const [reloadTick,setReloadTick]=useState(0);
+  const [wallState,setWallState]=useState<{items:Record<string,any>;mode:string;error:string;loading:boolean;legacyBackend:boolean}>({items:{},mode:'WAITING',error:'',loading:true,legacyBackend:false});
+  const live=useLiveMarkets();
+  const R=WALL_RANGES[range]||WALL_RANGES['5m'];
+
+  const list=index==='BANKNIFTY'
+    ? Object.keys(BANK_WEIGHTS).sort((a,b)=>BANK_WEIGHTS[b]-BANK_WEIGHTS[a]).slice(0,8).map(s=>({symbol:s,weight:BANK_WEIGHTS[s]}))
+    : Object.keys(NIFTY_WEIGHTS).sort((a,b)=>NIFTY_WEIGHTS[b]-NIFTY_WEIGHTS[a]).slice(0,16).map(s=>({symbol:s,weight:NIFTY_WEIGHTS[s]}));
+
+  const symsParam=list.map(x=>x.symbol).join(',');
+
+  useEffect(()=>{
+    let cancelled=false;
+    const loadWall=async(silent=false)=>{
+      if(!silent) setWallState(prev=>({...prev,loading:true,error:''}));
+      try{
+        const br=await fetch(`${API}/api/charts/batch?symbols=${encodeURIComponent(symsParam)}&interval=${R.interval}&days=${R.days}`);
+        if(br.ok){
+          const j=await br.json();
+          if(!cancelled) setWallState({items:j.items||{},mode:j.mode||'LIVE',error:j.error||'',loading:false,legacyBackend:false});
+          return;
+        }
+        if(br.status!==404) throw new Error(`Backend returned HTTP ${br.status} for /api/charts/batch`);
+        // Fallback for running backend instances that have not yet restarted with /api/charts/batch
+        const syms=symsParam.split(',').filter(Boolean);
+        const collected:Record<string,any>={};
+        for(let i=0;i<syms.length;i+=3){
+          const chunk=syms.slice(i,i+3);
+          await Promise.all(chunk.map(async sym=>{
+            try{
+              const r=await fetch(`${API}/api/chart/${encodeURIComponent(sym)}?interval=${R.interval}&days=${R.days}`);
+              if(r.ok) collected[sym.toUpperCase()]=await r.json();
+            }catch{}
+          }));
+        }
+        if(!cancelled){
+          const modes=Object.values(collected).map((v:any)=>v?.mode);
+          const mode=modes.some(m=>m==='LIVE')?'LIVE':'WAITING';
+          setWallState({items:collected,mode,error:'',loading:false,legacyBackend:true});
+        }
+      }catch(e:any){
+        if(!cancelled) setWallState(prev=>({...prev,loading:false,error:e?.message==='Failed to fetch'?'Backend is not reachable on port 8000.':(e?.message||'Failed to load charts.')}));
+      }
+    };
+    loadWall(false);
+    const id=setInterval(()=>{if(!document.hidden) loadWall(true)},R.poll);
+    return()=>{cancelled=true;clearInterval(id)};
+  },[symsParam,R.interval,R.days,R.poll,reloadTick]);
+
+  const norm=(s:string)=>s.replace(/\s/g,'').toUpperCase();
+  const liveMap=new Map<string,any>();
+  for(const x of live.items||[]) liveMap.set(norm(String(x.symbol||'')),x);
+
+  const idxTick=liveMap.get(index==='BANKNIFTY'?'NIFTYBANK':'NIFTY50');
+  const itemsMap=wallState.items||{};
+  const totalWt=list.reduce((s,x)=>s+x.weight,0);
+
+  return <div className="stack weight-charts-page">
+    <div className="page-head">
+      <div>
+        <h1>Index Heavyweights · Multi-Chart Wall</h1>
+        <p className="muted">Live charts for {index==='BANKNIFTY'?'Bank Nifty Top 8':'Nifty 50 Top 16'} stocks sorted by index weightage ({totalWt.toFixed(1)}% combined reference weight).</p>
+      </div>
+      <div className="row-end">
+        {idxTick?.value!=null&&<span className="wall-idx-pill"><b>{index==='BANKNIFTY'?'BANK NIFTY':'NIFTY 50'}</b> {num(idxTick.value)} <Chg v={idxTick.change}/></span>}
+        <Badge mode={wallState.mode||(live.connected?'LIVE':'WAITING')}/>
+      </div>
+    </div>
+
+    <div className="wall-toolbar">
+      <div className="seg">
+        <button className={index==='BANKNIFTY'?'on':''} onClick={()=>setIndex('BANKNIFTY')}>Bank Nifty · Top 8</button>
+        <button className={index==='NIFTY50'?'on':''} onClick={()=>setIndex('NIFTY50')}>Nifty 50 · Top 16</button>
+      </div>
+      <div className="seg chart-tf-seg">
+        {Object.keys(WALL_RANGES).map(k=><button key={k} className={k===range?'on':''} onClick={()=>setRange(k)}>{k}</button>)}
+      </div>
+      <div className="chart-mode-group">
+        <div className="seg">
+          {([2,3,4] as const).map(c=><button key={c} className={cols===c?'on':''} onClick={()=>setCols(c)}>{c} Col</button>)}
+        </div>
+        <button type="button" className={`btn ${ema20?'primary':''}`} onClick={()=>setEma20(v=>!v)} title="Toggle EMA 20 on all charts">EMA 20</button>
+        <button type="button" className="btn" onClick={()=>setReloadTick(t=>t+1)} title="Refresh all charts">↻</button>
+      </div>
+    </div>
+
+    <Problem error={wallState.error}/>
+    {wallState.legacyBackend&&<div className="note">Using compatibility chart loader because the running backend has not been restarted with the updated <code>backend/app/main.py</code> yet. Restart backend via <code>START_RIOX_TERMINAL.bat</code> for faster batch loading and <code>5s</code>/<code>15s</code> seconds charts.</div>}
+    {wallState.loading&&!Object.keys(itemsMap).length&&<Loading what={`all ${list.length} heavyweight charts`}/>}
+
+    <div className={`weight-wall-grid cols-${cols}`}>
+      {list.map((item,idx)=>{
+        const entry=itemsMap[item.symbol.toUpperCase()]||{};
+        const tick=liveMap.get(norm(item.symbol));
+        const liveLtp=tick?.value!=null?Number(tick.value):(entry.live_price!=null?Number(entry.live_price):null);
+        const liveChg=tick?.change!=null?Number(tick.change):(entry.live_change!=null?Number(entry.live_change):null);
+        let candles:any[]=entry.candles||[];
+        if(liveLtp!=null&&candles.length){
+          const last={...candles[candles.length-1]};
+          last.close=liveLtp;
+          last.high=Math.max(Number(last.high||liveLtp),liveLtp);
+          last.low=Math.min(Number(last.low||liveLtp),liveLtp);
+          candles=[...candles.slice(0,-1),last];
+        }
+        const px=liveLtp??(candles.length?candles[candles.length-1].close:null);
+        return <section className="panel weight-chart-card" key={`${index}-${item.symbol}`}>
+          <div className="weight-chart-head">
+            <div className="weight-chart-id">
+              <span className="weight-rank">#{idx+1}</span>
+              <button type="button" className="weight-sym-btn" onClick={()=>open(item.symbol)} title={`Open ${item.symbol} in full Markets view`}>{item.symbol}</button>
+              <span className="weight-wt">{item.weight.toFixed(2)}% wt</span>
+            </div>
+            <div className="weight-chart-px">
+              <b>{px!=null?num(px):'—'}</b>
+              {liveChg!=null&&<Chg v={liveChg}/>}
+              <button type="button" className="weight-open-btn" onClick={()=>open(item.symbol)} title="Open full chart in Markets">↗</button>
+            </div>
+          </div>
+          {entry.error
+            ? <div className="empty">{entry.error}</div>
+            : (candles.length
+                ? <CandleChart candles={candles} intraday={R.intraday} showSeconds={Boolean(R.seconds)} height={215} livePrice={liveLtp} mini forceEma20={ema20}/>
+                : <div className="empty">{wallState.loading?'Loading…':(R.seconds?'Waiting for live ticks…':'No candles yet. Connect broker to load live charts.')}</div>)}
+        </section>;
+      })}
+    </div>
+    <small className="muted">Weights are approximate reference values (may vary after NSE index rebalancing). Live prices and forming candles update continuously from your active broker WebSocket stream.</small>
+  </div>;
 }
 
 
@@ -253,8 +400,8 @@ export function Markets({symbol,open}:{symbol:string;open:(s:string)=>void}){
           <Problem error={err}/>
           {ch.loading&&!ch.data?<Loading what="chart"/>:(candles.length?<CandleChart candles={candles} intraday={R.intraday} showSeconds={Boolean(R.seconds)} height={380} livePrice={liveLtp}/>:(!err&&<Empty>{R.seconds?'Waiting for live broker ticks to build seconds candles (keep Markets open during live session).':'No candles yet. If market is closed, try 1D/1W — or switch to TradingView above.'}</Empty>))}
         </>:<>
-          <TradingViewWidget symbol={sym} exchange={meta?.exchange} intervalRange={range} height={420}/>
-          <small className="muted">TradingView public chart ({sym}). For exact broker ticks &amp; F&amp;O contracts use <b>Broker Live</b>; use <b>NSE Chart ↗</b> to open NSE&apos;s official charting portal in a new tab.</small>
+          <TradingViewWidget symbol={sym} exchange={meta?.exchange} intervalRange={range} height={420} onSwitchBroker={()=>switchChartView('broker')}/>
+          <small className="muted">TradingView Embed loads BSE End-of-Day (1D / 1W) for stocks &amp; SENSEX because NSE blocks external widgets. For live NSE intraday (1s–4H) &amp; F&amp;O, use <b>Broker Live</b>.</small>
         </>}
       </Panel>
       <Panel title="Quote details">

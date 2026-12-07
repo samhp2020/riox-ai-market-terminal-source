@@ -1,13 +1,13 @@
 'use client';
 import {useEffect,useMemo,useRef,useState} from 'react';
 import {API,useApi,useLiveMarkets,num,pct,dir,inr,signed} from './lib';
-import {Command,Markets,Options,IndexBreadth,MarketFlow} from './tabs1';
+import {Command,Markets,Options,IndexBreadth,MarketFlow,WeightCharts} from './tabs1';
 import {News,PreMarket,AIBrain,Portfolio,Screener,Companies,Economy} from './tabs2';
 import {GlobalMarkets,Sectors,Macro,Watchlists,Alerts,Research,StockIntel,Heatmap,Correlation,Strategies,EconCalendar,FiiDii} from './tabs3';
 import {TechnicalAnalysis,TechnicalAlertMonitor} from './technical';
 import {CreditBadge,AboutModal,CREDIT} from './credits';
 
-const TABS=['Command','Market flow','Index breadth','Markets','Technical Analysis','Heatmap','Pre-market','Global','Sectors','News','Options','Strategies','AI brain','Macro','Calendar','Economy','FII/DII','Companies','Screeners','Analysis','Stock Intel','Correlation','Watchlists','Alerts','Portfolio'] as const;
+const TABS=['Command','Market flow','Index breadth','Weight Charts','Markets','Technical Analysis','Heatmap','Pre-market','Global','Sectors','News','Options','Strategies','AI brain','Macro','Calendar','Economy','FII/DII','Companies','Screeners','Analysis','Stock Intel','Correlation','Watchlists','Alerts','Portfolio'] as const;
 type Tab=typeof TABS[number];
 
 /* ---------- Kite setup ---------- */
@@ -28,78 +28,6 @@ function Setup({close,done}:{close:()=>void;done:()=>void}){
     <input className="input" placeholder="API secret" type="password" value={s} onChange={e=>setS(e.target.value)}/>
     {msg&&<div className={ok?'note':'problem'}>{msg}</div>}
     <div className="row-end"><button className="btn" onClick={close}>Close</button><button className="btn primary" onClick={save}>Save keys</button></div>
-  </div></div>;
-}
-
-
-/* ---------- Upstox setup ---------- */
-function UpstoxSetup({close,done}:{close:()=>void;done:()=>void}){
-  const [id,setId]=useState(''),[secret,setSecret]=useState(''),[redirect,setRedirect]=useState('http://localhost:8000/api/upstox/callback'),[msg,setMsg]=useState(''),[ok,setOk]=useState(false);
-  const save=async()=>{
-    if(!id||!secret) return setMsg('Enter both the Client ID and Client Secret.');
-    try{
-      const r=await(await fetch(`${API}/api/upstox/config`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({client_id:id.trim(),client_secret:secret.trim(),redirect_uri:redirect.trim()})})).json();
-      if(r.saved){setOk(true);setMsg('Saved on this computer. Now click Connect Upstox to log in.');setId('');setSecret('');done()}else setMsg(r.error||'Could not save.');
-    }catch{setMsg('Backend is not reachable on localhost:8000.')}
-  };
-  return <div className="modal" onClick={close}><div className="modalbox" onClick={e=>e.stopPropagation()}>
-    <h2>Set up Upstox Connect</h2>
-    <p>Your Client ID and secret are stored locally in <code>backend/.env</code>.</p>
-    <ol className="steps"><li>Create an app in Upstox Developer Apps.</li><li>Set the <b>Redirect URI</b> exactly to <code>http://localhost:8000/api/upstox/callback</code>.</li><li>Paste the Client ID and Client Secret below.</li></ol>
-    <input className="input" placeholder="Client ID / API key" value={id} onChange={e=>setId(e.target.value)}/>
-    <input className="input" placeholder="Client Secret / API secret" type="password" value={secret} onChange={e=>setSecret(e.target.value)}/>
-    <input className="input" placeholder="Redirect URI" value={redirect} onChange={e=>setRedirect(e.target.value)}/>
-    {msg&&<div className={ok?'note':'problem'}>{msg}</div>}
-    <div className="row-end"><button className="btn" onClick={close}>Close</button><button className="btn primary" onClick={save}>Save keys</button></div>
-  </div></div>;
-}
-
-/* ---------- Single active broker ---------- */
-function getActiveBroker(): 'kite'|'upstox' {
-  if(typeof window==='undefined') return 'kite';
-  return (localStorage.getItem('amt_active_broker')==='upstox'?'upstox':'kite');
-}
-function setActiveBroker(b:'kite'|'upstox'){
-  if(typeof window!=='undefined'){
-    localStorage.setItem('amt_active_broker',b);
-    fetch(`${API}/api/broker/select`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({broker:b})}).catch(()=>{});
-    window.dispatchEvent(new CustomEvent('amt-broker-changed',{detail:b}));
-  }
-}
-function BrokerSetup({close,reloadKite,reloadUpstox}:{close:()=>void;reloadKite:()=>void;reloadUpstox:()=>void}){
-  const [broker,setBroker]=useState<'kite'|'upstox'>(getActiveBroker());
-  const ks=useApi('/api/kite/status',3000), us=useApi('/api/upstox/status',3000);
-  const [showK,setShowK]=useState(false),[showU,setShowU]=useState(false);
-  const connect=()=>location.assign(`${API}${broker==='kite'?'/api/kite/login':'/api/upstox/login'}`);
-  const choose=(b:'kite'|'upstox')=>{setBroker(b);setActiveBroker(b)};
-  const disconnect=async()=>{
-    try{
-      await fetch(`${API}/api/broker/logout`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({broker})});
-      if(broker==='kite') ks.reload(); else us.reload();
-      window.dispatchEvent(new CustomEvent('amt-broker-disconnected',{detail:broker}));
-    }catch{}
-  };
-  const st=broker==='kite'?ks.data:us.data;
-  const isConnected=broker==='kite'?!!(ks.data?.connected||ks.data?.stream_connected):!!(us.data?.connected||us.data?.stream_connected);
-  return <div className="modal" onClick={close}><div className="modalbox broker-modal" onClick={e=>e.stopPropagation()}>
-    <div className="broker-head"><div><h2>Select Broker</h2><p className="muted">Use <b>one broker at a time</b>. Portfolio, P&L and account data are taken only from the selected broker.</p></div><button className="btn" onClick={close}>Close</button></div>
-    <div className="broker-choice">
-      <button className={`broker-choice-btn ${broker==='kite'?'selected':''}`} onClick={()=>choose('kite')}>
-        <span className="broker-logo">K</span><span><b>Kite / Zerodha</b><small>{ks.data?.stream_connected?'LIVE market feed':ks.data?.configured?'Configured':'Not configured'}</small></span><span className="choice-radio">{broker==='kite'?'●':'○'}</span>
-      </button>
-      <button className={`broker-choice-btn ${broker==='upstox'?'selected':''}`} onClick={()=>choose('upstox')}>
-        <span className="broker-logo upstox-logo">U</span><span><b>Upstox</b><small>{us.data?.connected?'LIVE account':us.data?.configured?'Configured':'Not configured'}</small></span><span className="choice-radio">{broker==='upstox'?'●':'○'}</span>
-      </button>
-    </div>
-    <div className="broker-card">
-      <div className="broker-status"><span className={`dot ${st?.stream_connected||st?.connected?'ok':st?.configured?'warn':'bad'}`}></span><b>{broker==='kite'?(ks.data?.stream_connected?'Kite LIVE':ks.data?.configured?'Kite configured':'Kite not configured'):(us.data?.connected?'Upstox LIVE':us.data?.configured?'Upstox configured':'Upstox not configured')}</b></div>
-      <p className="muted">{broker==='kite'?'Zerodha Kite Connect — live market feed, positions, holdings, funds and orders.':'Upstox OAuth — positions, holdings, funds and orders. LIVE market feed + historical candles + quotes + screeners use Upstox when Upstox is selected.'}</p>
-      {broker==='upstox'&&us.data?.error&&<div className="problem">{us.data.error}</div>}
-      <div className="row-end"><button className="btn" onClick={()=>broker==='kite'?setShowK(true):setShowU(true)}>API Keys</button>{isConnected&&<button className="btn danger" onClick={disconnect}>Logout / Disconnect</button>}<button className="btn primary" onClick={connect}>{st?.configured?(broker==='kite'?'Connect Kite':'Connect Upstox'):(broker==='kite'?'Set up Kite':'Set up Upstox')}</button></div>
-    </div>
-    <div className="broker-active-note">Active broker: <b>{broker==='kite'?'Kite / Zerodha':'Upstox'}</b> · only this broker is used by the Portfolio and P&L header.</div>
-    {showK&&<Setup close={()=>setShowK(false)} done={()=>{reloadKite();ks.reload()}}/>}
-    {showU&&<UpstoxSetup close={()=>setShowU(false)} done={()=>{reloadUpstox();us.reload()}}/>}
   </div></div>;
 }
 
@@ -393,10 +321,8 @@ function Palette({close,go,pick}:{close:()=>void;go:(t:Tab)=>void;pick:(s:string
 
 /* ---------- Live positions strip (header) ---------- */
 function PositionsStrip({open,goPortfolio}:{open:(s:string)=>void;goPortfolio:()=>void}){
-  const [broker,setBroker]=useState<'kite'|'upstox'>(getActiveBroker());
-  const {data:d}=useApi(broker==='kite'?'/api/portfolio':'/api/upstox/portfolio',2500);
+  const {data:d}=useApi('/api/portfolio',2500);
   const live=useLiveMarkets();
-  useEffect(()=>{const h=(e:any)=>setBroker(e.detail==='upstox'?'upstox':'kite');window.addEventListener('amt-broker-changed',h);setActiveBroker(getActiveBroker());return()=>window.removeEventListener('amt-broker-changed',h)},[]);
   // Hooks must run in the same order on every render. Keep useMemo before any early return.
   const liveMap=useMemo(()=>{const m:Record<string,any>={};for(const x of live.items||[])m[String(x.symbol||'').toUpperCase()]=x;return m},[live.items]);
   const kd=d&&(d.mode==='LIVE'||d.mode==='PARTIAL')?d:null;
@@ -412,10 +338,9 @@ function PositionsStrip({open,goPortfolio}:{open:(s:string)=>void;goPortfolio:()
     return {...p,sym,ltp,pnl,pnlPct};
   });
   const total=Number(d.total_pnl||0);
-  const label=broker==='upstox'?'UPSTOX':'KITE';
-  return <div className="pos-strip" title={`${label} positions · broker-reported Portfolio P&L`}>
+  return <div className="pos-strip" title="KITE positions · broker-reported Portfolio P&L">
     <button className="pos-total pos-total-premium" onClick={goPortfolio}>
-      <span className="pos-label-row"><small>{label} · PORTFOLIO P&L</small><i>LIVE</i></span>
+      <span className="pos-label-row"><small>KITE · PORTFOLIO P&L</small><i>LIVE</i></span>
       <b className={total>0?'up':total<0?'down':''}>{signed(total)}</b>
       <em>{pos.length} open position{pos.length===1?'':'s'}</em>
     </button>
@@ -424,9 +349,8 @@ function PositionsStrip({open,goPortfolio}:{open:(s:string)=>void;goPortfolio:()
 }
 
 export default function Home(){
-  const [tab,setTab]=useState<Tab>('Command'),[symbol,setSymbol]=useState('NIFTY 50'),[setup,setSetup]=useState(false),[palette,setPalette]=useState(false),[brokers,setBrokers]=useState(false),[about,setAbout]=useState(false);
+  const [tab,setTab]=useState<Tab>('Command'),[symbol,setSymbol]=useState('NIFTY 50'),[setup,setSetup]=useState(false),[palette,setPalette]=useState(false),[about,setAbout]=useState(false);
   const [theme,setTheme]=useState<'dark'|'light'>('dark');
-  const [broker,setBroker]=useState<'kite'|'upstox'>(getActiveBroker());
   useEffect(()=>{
     const saved=localStorage.getItem('amt_theme');
     if(saved==='light'||saved==='dark') setTheme(saved);
@@ -436,12 +360,10 @@ export default function Home(){
     localStorage.setItem('amt_theme',theme);
   },[theme]);
   const st=useApi('/api/kite/status',3000);
-  const ust=useApi('/api/upstox/status',3000);
-  useEffect(()=>{const h=(e:any)=>setBroker(e.detail==='upstox'?'upstox':'kite');window.addEventListener('amt-broker-changed',h);setActiveBroker(getActiveBroker());return()=>window.removeEventListener('amt-broker-changed',h)},[]);
   const live=useLiveMarkets();
-  const s=broker==='kite'?st.data:ust.data,down=broker==='kite'?(!!st.error&&!s):(!!ust.error&&!s),streaming=!!s?.stream_connected;
+  const s=st.data,down=!!st.error&&!s,streaming=!!s?.stream_connected;
   const open=(sym:string)=>{setSymbol(sym);setTab('Markets')};
-  const connect=()=>location.assign(`${API}${broker==='kite'?'/api/kite/login':'/api/upstox/login'}`);
+  const connect=()=>location.assign(`${API}/api/kite/login`);
   useEffect(()=>{
     const openTab=(e:any)=>setTab(e.detail==='Technical Analysis'?'Technical Analysis':'Markets');
     window.addEventListener('amt-open-tab',openTab);
@@ -454,6 +376,7 @@ export default function Home(){
   const body=()=>{switch(tab){
     case 'Command':return <Command open={open}/>;
     case 'Index breadth':return <IndexBreadth open={open}/>;
+    case 'Weight Charts':return <WeightCharts open={open}/>;
     case 'Market flow':return <MarketFlow open={open}/>;
     case 'Markets':return <Markets symbol={symbol} open={open}/>;
     case 'Technical Analysis':return <TechnicalAnalysis symbol={symbol} open={open}/>;
@@ -479,7 +402,7 @@ export default function Home(){
     case 'Portfolio':return <Portfolio connect={connect}/>;
   }};
   useEffect(()=>{if(!about)return;const h=(e:KeyboardEvent)=>{if(e.key==='Escape')setAbout(false)};window.addEventListener('keydown',h);return()=>window.removeEventListener('keydown',h)},[about]);
-  const status=down?{c:'bad',t:'Backend offline'}:(broker==='kite'?(streaming?{c:'ok',t:'Kite live'}:s?.needs_login?{c:'warn',t:'Kite session expired'}:{c:'warn',t:'Kite not connected'}):(s?.stream_connected?{c:'ok',t:'Upstox live'}:s?.connected?{c:'warn',t:'Upstox connected'}:{c:'warn',t:'Upstox not connected'}));
+  const status=down?{c:'bad',t:'Backend offline'}:(streaming?{c:'ok',t:'Kite live'}:s?.needs_login?{c:'warn',t:'Kite session expired'}:{c:'warn',t:'Kite not connected'});
   return <main>
     <header>
       <div className="brand">RIO<span>X</span> TERMINAL</div>
@@ -492,28 +415,27 @@ export default function Home(){
         </button>
         {s?.session&&<span className={`session ${s.session==='OPEN'?'ok':''}`}>{s.session.toLowerCase().replace(/^./,(c:string)=>c.toUpperCase())}</span>}
         <span className={`dot ${status.c}`}>{status.t}</span>
-        {!down&&!(s?.connected||s?.stream_connected)&&<button className="btn primary" onClick={s?.configured?connect:()=>setSetup(true)}>{s?.configured?(broker==='kite'?'Connect Kite':'Connect Upstox'):(broker==='kite'?'Set up Kite':'Set up Upstox')}</button>}
-        {!down&&(s?.connected||s?.stream_connected)&&<button className="btn danger" onClick={async()=>{try{await fetch(`${API}/api/broker/logout`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({broker})});if(broker==='kite')st.reload();else ust.reload();}catch{}}} title={`Disconnect ${broker==='kite'?'Kite':'Upstox'}`}>LOGOUT</button>}
-        {!down&&<button className="btn ghost broker-btn" onClick={()=>setBrokers(true)} title="Select one active broker">
-          <span className={!!s?.stream_connected?'broker-dot live':''}>{broker==='kite'?'K':'U'}</span> {broker==='kite'?'KITE':'UPSTOX'}
+        {!down&&!(s?.connected||s?.stream_connected)&&<button className="btn primary" onClick={s?.configured?connect:()=>setSetup(true)}>{s?.configured?'Connect Kite':'Set up Kite'}</button>}
+        {!down&&(s?.connected||s?.stream_connected)&&<button className="btn danger" onClick={async()=>{try{await fetch(`${API}/api/broker/logout`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({broker:'kite'})});st.reload();}catch{}}} title="Disconnect Kite">LOGOUT</button>}
+        {!down&&<button className="btn ghost broker-btn" onClick={()=>setSetup(true)} title="Configure Kite API keys">
+          <span className={!!s?.stream_connected?'broker-dot live':''}>K</span> KITE
         </button>}
       </div>
     </header>
     {down&&<div className="banner">The backend is not running. Start it with <code>START_RIOX_TERMINAL.bat</code> (or <code>uvicorn app.main:app --port 8000</code> inside <code>backend</code>). This page reconnects automatically.</div>}
-    {s?.error&&!streaming&&!down&&<div className="banner warn">{broker==='kite'&&s.needs_login?'Your Kite session has expired (Kite tokens last one day). Click Connect Kite to log in again.':`${broker==='kite'?'Kite':'Upstox'} message: ${s.error}`}</div>}
+    {s?.error&&!streaming&&!down&&<div className="banner warn">{s.needs_login?'Your Kite session has expired (Kite tokens last one day). Click Connect Kite to log in again.':`Kite message: ${s.error}`}</div>}
     <div className="ticker" aria-label="Live indices">
       {(()=>{
         const indices=(live.items||[]).filter((x:any)=>String(x.kind||'').toUpperCase()==='INDEX');
         return indices.length?indices.map((x:any)=><button key={x.symbol} className="tick" onClick={()=>open(x.symbol)}><small>{x.symbol}</small><b>{num(x.value)}</b><span className={`chg ${dir(x.change)}`}>{x.change_abs!=null?signed(x.change_abs):'—'} <small>({pct(x.change)})</small></span></button>)
-          :<span className="tick-empty">{streaming?'Waiting for index ticks…':`Live indices appear here once ${broker==='kite'?'Kite':'Upstox'} is connected. No placeholder values are shown.`}</span>;
+          :<span className="tick-empty">{streaming?'Waiting for index ticks…':'Live indices appear here once Kite is connected. No placeholder values are shown.'}</span>;
       })()}
     </div>
     <nav>{TABS.map(t=><button key={t} className={t===tab?'active':''} onClick={()=>setTab(t)}>{t}</button>)}</nav>
     <div className="content">{body()}</div>
-    <footer><span>RIOX TERMINAL v3.5.34 · BLOOMBERG-STYLE LAYOUT</span><span>{broker==='kite'?'Kite market + account data':'Upstox market + account data'} · one active broker · personal use only · analysis ≠ advice</span><CreditBadge onAbout={()=>setAbout(true)}/></footer>
-    {setup&&<>{broker==='kite'?<Setup close={()=>setSetup(false)} done={()=>st.reload()}/>:<UpstoxSetup close={()=>setSetup(false)} done={()=>ust.reload()}/>}</>} 
+    <footer><span>RIOX TERMINAL v3.5.34 · BLOOMBERG-STYLE LAYOUT</span><span>Kite market + account data · personal use only · analysis ≠ advice</span><CreditBadge onAbout={()=>setAbout(true)}/></footer>
+    {setup&&<Setup close={()=>setSetup(false)} done={()=>st.reload()}/>}
     {about&&<AboutModal close={()=>setAbout(false)}/>}
-    {brokers&&<BrokerSetup close={()=>setBrokers(false)} reloadKite={()=>st.reload()} reloadUpstox={()=>ust.reload()}/>}
     {palette&&<Palette close={()=>setPalette(false)} go={t=>setTab(t)} pick={open}/>}
     <FloatingAI/>
     <TechnicalAlertMonitor/>

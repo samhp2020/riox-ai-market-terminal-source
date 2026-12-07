@@ -13,14 +13,6 @@ from fastapi import FastAPI, Request, Body, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
 from dotenv import load_dotenv, set_key
-try:
-    import upstox_client
-except Exception:
-    upstox_client = None
-try:
-    from google.protobuf.json_format import MessageToDict
-except Exception:
-    MessageToDict = None
 
 try:
     from kiteconnect import KiteConnect, KiteTicker
@@ -56,29 +48,13 @@ kite_subscribed: set[int] = set()
 market_state: dict[int,dict[str,Any]] = {}
 last_tick = None
 provider = {'mode':'WAITING','source':'ZERODHA KITE','connected':False,'last_update':None,'error':None}
-upstox_access_token = os.getenv('UPSTOX_ACCESS_TOKEN','').strip()
-upstox_connected = bool(upstox_access_token)
-upstox_profile = None
-upstox_provider = {'mode':'WAITING','source':'UPSTOX','connected':bool(upstox_access_token),'last_update':None,'error':None}
-upstox_streamer = None
-upstox_market_state: dict[str,dict[str,Any]] = {}
-upstox_instruments: dict[str,dict[str,Any]] = {}
-upstox_key_to_meta: dict[str,dict[str,Any]] = {}
-upstox_global_instruments: dict[str,dict[str,Any]] = {}
-upstox_global_rows: list[dict[str,Any]] = []
 orderflow_prev_oi_worker_running = False
-upstox_lock = threading.RLock()
 ws_clients: set[WebSocket] = set()
 proxy_tokens: dict[str,int] = {}   # label -> token for FX / commodity futures proxies
 orderflow_prev_oi: dict[int,dict[str,Any]] = {}
 orderflow_prev_oi_pending: set[int] = set()
 orderflow_prev_oi_lock = threading.RLock()
 orderflow_future_cache: dict[str,Any] = {'at':0,'rows':[]}
-upstox_orderflow_futures: list[dict[str,Any]] = []
-upstox_orderflow_prev_oi: dict[str,dict[str,Any]] = {}
-upstox_orderflow_prev_oi_pending: set[str] = set()
-upstox_orderflow_prev_oi_lock = threading.RLock()
-upstox_orderflow_prev_oi_worker_running = False
 
 # Core equity universe for the Command Center / Movers / Breadth / instrument picker.
 # Keep this focused on the major benchmark stocks instead of the entire NSE cash universe.
@@ -229,211 +205,10 @@ def save_env(name,value):
     set_key(str(ENV),name,value); os.environ[name]=value
 
 def active_broker():
-    return 'upstox' if env('ACTIVE_BROKER').lower() == 'upstox' else 'kite'
+    return 'kite'
 
 def active_source():
-    return 'UPSTOX' if active_broker() == 'upstox' else 'ZERODHA KITE'
-
-def upstox_ready():
-    return bool(upstox_access_token)
-
-UPSTOX_API='https://api.upstox.com/v2'
-
-def upstox_headers():
-    if not upstox_access_token:
-        raise RuntimeError('Upstox is not connected. Click Connect Upstox first.')
-    return {'Accept':'application/json','Authorization':f'Bearer {upstox_access_token}'}
-
-def upstox_get(path, params=None):
-    r=requests.get(UPSTOX_API+path,headers=upstox_headers(),params=params or {},timeout=12)
-    if r.status_code == 401:
-        upstox_provider.update({'connected':False,'mode':'EXPIRED','error':'Upstox session expired — click CONNECT UPSTOX'})
-        raise RuntimeError('Upstox session expired — click CONNECT UPSTOX')
-    r.raise_for_status()
-    j=r.json()
-    if isinstance(j,dict) and j.get('status') not in (None,'success'):
-        raise RuntimeError(str(j.get('errors') or j))
-    return j.get('data',j)
-
-def upstox_login_url():
-    cid=env('UPSTOX_CLIENT_ID')
-    if not cid: raise RuntimeError('UPSTOX_CLIENT_ID not configured')
-    redirect=env('UPSTOX_REDIRECT_URI') or 'http://localhost:8000/api/upstox/callback'
-    return 'https://api.upstox.com/v2/login/authorization/dialog?'+requests.compat.urlencode({
-        'response_type':'code','client_id':cid,'redirect_uri':redirect
-    })
-
-def _upstox_search(query, segment='EQ', exchange='NSE'):
-    """Resolve an Upstox instrument key from the broker's own instrument search API."""
-    if not upstox_access_token:
-        return None
-    ck=f'upinst:{exchange}:{segment}:{query.upper()}'
-    hit=cache_get(ck)
-    if hit is not None: return hit
-    try:
-        r=requests.get(UPSTOX_API+'/instruments/search', headers=upstox_headers(), params={
-            'query':query,'exchanges':exchange,'segments':segment,'page_number':1,'records':30
-        }, timeout=10)
-        if r.status_code == 401:
-            upstox_provider.update({'connected':False,'mode':'EXPIRED','error':'Upstox session expired — click CONNECT UPSTOX'})
-            return None
-        r.raise_for_status(); data=(r.json().get('data') or [])
-        exact=[x for x in data if str(x.get('trading_symbol','')).upper()==query.upper()]
-        row=(exact[0] if exact else (data[0] if data else None))
-        if row: cache_put(ck,row,3600)
-        return row
-    except Exception as e:
-        upstox_provider['error']=str(e)[:240]
-        return None
-
-def load_upstox_global_instruments():
-    if not upstox_access_token or upstox_global_instruments: return list(upstox_global_instruments.values())
-    try:
-        import gzip
-        url='https://assets.upstox.com/market-quote/instruments/exchange/global.json.gz'
-        rr=requests.get(url,timeout=20); rr.raise_for_status()
-        rows=json.loads(gzip.decompress(rr.content).decode('utf-8'))
-        upstox_global_rows.clear()
-        for row in rows if isinstance(rows,list) else []:
-            name=str(row.get('name') or row.get('trading_symbol') or '').upper()
-            if name:
-                upstox_global_instruments[name]=row
-                upstox_key_to_meta[str(row.get('instrument_key'))]=row
-                upstox_global_rows.append(row)
-        return list(upstox_global_rows)
-    except Exception as e:
-        upstox_provider['error']=f'Global instruments: {str(e)[:180]}'
-        return []
-
-def resolve_upstox_universe():
-    """Build the active terminal universe entirely from Upstox instrument keys."""
-    if not upstox_access_token: return []
-    keys=[]
-    # Major indices. Upstox instrument search is used so symbols are not guessed.
-    index_queries=['NIFTY 50','NIFTY BANK','SENSEX','INDIA VIX','NIFTY FIN SERVICE','NIFTY NEXT 50','NIFTY MIDCAP 50','NIFTY AUTO','NIFTY PHARMA','NIFTY FMCG','NIFTY METAL','NIFTY REALTY','NIFTY PSU BANK']
-    for q in index_queries:
-        row=_upstox_search(q,'INDEX','NSE') or (_upstox_search(q,'INDEX','BSE') if q=='SENSEX' else None)
-        if row:
-            key=str(row.get('instrument_key')); meta={**row,'instrument_key':key,'trading_symbol':row.get('trading_symbol') or q}
-            upstox_instruments[str(meta.get('trading_symbol')).upper()]=meta; upstox_key_to_meta[key]=meta; keys.append(key)
-    # Core cash equities. Exact symbol search prevents ETFs/debt instruments from entering.
-    def one(sym):
-        row=_upstox_search(sym,'EQ','NSE')
-        if not row: return None
-        if str(row.get('trading_symbol','')).upper()!=sym.upper(): return None
-        return row
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        for sym,row in zip(sorted(CORE_STOCKS), ex.map(one, sorted(CORE_STOCKS))):
-            if row:
-                key=str(row.get('instrument_key')); meta={**row,'instrument_key':key}
-                upstox_instruments[sym.upper()]=meta; upstox_key_to_meta[key]=meta; keys.append(key)
-    load_upstox_global_instruments()
-    global_rows=list(upstox_global_rows)
-    for row in global_rows:
-        seg=str(row.get('segment',''))
-        if seg in ('GLOBAL_INDEX','GLOBAL_INDICATOR'):
-            keys.append(str(row.get('instrument_key')))
-    # Resolve nearest-expiry NSE stock/index futures from Upstox's published instrument master.
-    today=datetime.now(IST).date(); grouped={}
-    for row in global_rows:
-        it=str(row.get('instrument_type') or '').upper(); seg=str(row.get('segment') or '').upper()
-        if it not in ('FUT','FUTIDX','FUTSTK') and not (('FO' in seg or 'FUT' in seg) and str(row.get('trading_symbol') or '').upper().endswith('FUT')):
-            continue
-        exp=row.get('expiry')
-        try: expd=datetime.fromisoformat(str(exp)[:10]).date()
-        except Exception: continue
-        if expd<today: continue
-        sym=str(row.get('underlying_symbol') or row.get('underlying_key') or row.get('name') or '').upper().strip()
-        if not sym: continue
-        prev=grouped.get(sym)
-        if prev is None or expd<prev[0]: grouped[sym]=(expd,row)
-    upstox_orderflow_futures.clear()
-    for sym,(expd,row) in grouped.items():
-        meta={**row,'orderflow_symbol':sym,'instrument_key':str(row.get('instrument_key'))}
-        upstox_orderflow_futures.append(meta); upstox_key_to_meta[meta['instrument_key']]=meta
-        keys.append(meta['instrument_key'])
-    return list(dict.fromkeys(keys))
-
-def _deep_get(obj, *path):
-    cur=obj
-    for k in path:
-        if not isinstance(cur,dict): return None
-        cur=cur.get(k)
-    return cur
-
-def normalize_upstox_feed(key, feed):
-    """Normalize Upstox V3 protobuf feed into the terminal's broker-neutral market state."""
-    if not isinstance(feed,dict): return None
-    ff=feed.get('fullFeed') or {}
-    market=ff.get('marketFF') or ff.get('indexFF') or {}
-    ltpc=feed.get('ltpc') or market.get('ltpc') or _deep_get(feed,'fullFeed','marketFF','ltpc') or {}
-    ltp=safe_num(ltpc.get('ltp')); close=safe_num(ltpc.get('cp'))
-    if ltp is None: return None
-    ch=pct(ltp,close) if close else 0
-    vol=ltpc.get('ltq') or market.get('volume')
-    oi=market.get('oi') or feed.get('oi')
-    ohlc={}
-    oh=market.get('marketOHLC') or ff.get('marketOHLC') or feed.get('marketOHLC')
-    arr=(oh or {}).get('ohlc') if isinstance(oh,dict) else None
-    if isinstance(arr,list):
-        daily=next((x for x in arr if x.get('interval')=='1d'), arr[-1] if arr else None)
-        if daily:
-            ohlc={'open':safe_num(daily.get('open')),'high':safe_num(daily.get('high')),'low':safe_num(daily.get('low')),'close':safe_num(daily.get('close')),'volume':daily.get('vol')}
-    meta=upstox_key_to_meta.get(key,{})
-    return {'instrument_token':key,'instrument_key':key,'exchange':meta.get('exchange'),'segment':meta.get('segment'),'tradingsymbol':meta.get('trading_symbol') or meta.get('short_name') or key,
-            'name':meta.get('name'),'instrument_type':meta.get('instrument_type'),'last_price':ltp,'change':ch,'change_abs':((ltp-close) if ltp is not None and close is not None else None),'change_pct':ch,'volume':vol,'oi':oi,'ohlc':ohlc or {'close':close},'timestamp':iso(),'source':'UPSTOX V3 WEBSOCKET'}
-
-def start_upstox_stream():
-    global upstox_streamer
-    if not upstox_ready() or upstox_client is None:
-        upstox_provider.update({'mode':'OFFLINE','connected':False,'error':'Upstox SDK/access token unavailable'})
-        return
-    try:
-        keys=resolve_upstox_universe()
-        if not keys:
-            upstox_provider.update({'mode':'WAITING','connected':False,'error':'Could not resolve Upstox instrument keys'})
-            return
-        cfg=upstox_client.Configuration(); cfg.access_token=upstox_access_token
-        api=upstox_client.ApiClient(cfg)
-        try:
-            if upstox_streamer: upstox_streamer.disconnect()
-        except Exception: pass
-        upstox_streamer=upstox_client.MarketDataStreamerV3(api, keys, 'full')
-        def on_open(*args):
-            upstox_provider.update({'mode':'LIVE','source':'UPSTOX V3 WEBSOCKET','connected':True,'error':None,'last_update':iso(),'subscribed_instruments':len(keys)})
-        def on_message(message):
-            global last_tick
-            try:
-                data=message
-                if MessageToDict is not None and hasattr(message,'DESCRIPTOR'):
-                    data=MessageToDict(message, preserving_proto_field_name=False)
-                feeds=(data or {}).get('feeds') or {}
-                with lock:
-                    for key,feed in feeds.items():
-                        x=normalize_upstox_feed(key,feed)
-                        if x:
-                            upstox_market_state[key]=x
-                            _record_second_bar(f'upstox:{key}', x.get('last_price'), x.get('volume'))
-                    last_tick=iso()
-                upstox_provider.update({'mode':'LIVE','source':'UPSTOX V3 WEBSOCKET','connected':True,'last_update':last_tick,'subscribed_instruments':len(keys)})
-            except Exception as e:
-                upstox_provider['error']=str(e)[:240]
-        def on_error(*args): upstox_provider.update({'connected':False,'mode':'ERROR','error':str(args[-1])[:240]})
-        def on_close(*args): upstox_provider.update({'connected':False,'mode':'DISCONNECTED','error':str(args[-1])[:240] if args else None})
-        upstox_streamer.on('open',on_open); upstox_streamer.on('message',on_message); upstox_streamer.on('error',on_error); upstox_streamer.on('close',on_close)
-        try: upstox_streamer.auto_reconnect(True,5,20)
-        except Exception: pass
-        threading.Thread(target=upstox_streamer.connect,daemon=True).start()
-    except Exception as e:
-        upstox_provider.update({'mode':'ERROR','connected':False,'error':str(e)[:300]})
-
-def stop_upstox_stream():
-    global upstox_streamer
-    try:
-        if upstox_streamer: upstox_streamer.disconnect()
-    except Exception: pass
-    upstox_streamer=None
-    upstox_provider.update({'connected':False,'mode':'STOPPED'})
+    return 'ZERODHA KITE'
 
 def stop_kite_stream():
     global kite_ticker
@@ -444,10 +219,7 @@ def stop_kite_stream():
     provider.update({'connected':False,'mode':'STOPPED'})
 
 def start_active_broker_stream():
-    if active_broker()=='upstox':
-        stop_kite_stream(); threading.Thread(target=start_upstox_stream,daemon=True).start()
-    else:
-        stop_upstox_stream(); threading.Thread(target=start_kite_stream,daemon=True).start()
+    threading.Thread(target=start_kite_stream,daemon=True).start()
 
 def kite_ready(): return KiteConnect is not None and bool(env('KITE_API_KEY')) and bool(kite_access_token)
 def get_kite():
@@ -569,186 +341,28 @@ def login_url(): return get_kite().login_url()
 # ---------------- active broker ----------------
 @app.get('/api/broker/active')
 def broker_active():
-    b=active_broker(); st=upstox_provider if b=='upstox' else provider
-    return {'broker':b,'source':active_source(),'mode':st.get('mode'),'connected':bool(st.get('connected')),'error':st.get('error')}
+    return {'broker':'kite','source':active_source(),'mode':provider.get('mode'),'connected':bool(provider.get('connected')),'error':provider.get('error')}
 
 @app.post('/api/broker/select')
 def broker_select(payload:dict=Body(...)):
     b=str(payload.get('broker','kite')).lower().strip()
-    if b not in ('kite','upstox'): return {'selected':False,'error':'Broker must be kite or upstox'}
-    old=active_broker()
-    save_env('ACTIVE_BROKER',b)
-    if old!=b: start_active_broker_stream()
-    return {'selected':True,'broker':b,'source':active_source()}
+    if b!='kite': return {'selected':False,'error':'Only Zerodha Kite is enabled.'}
+    return {'selected':True,'broker':'kite','source':active_source()}
 
 @app.post('/api/broker/logout')
 def broker_logout(payload:dict|None=Body(default=None)):
-    """Disconnect the selected broker locally and clear its saved access token."""
+    """Disconnect Zerodha Kite locally and clear its saved access token."""
     global kite_access_token, kite_connected, kite_client
-    global upstox_access_token, upstox_connected, upstox_profile
-    b=str((payload or {}).get('broker') or active_broker()).lower().strip()
-    if b not in ('kite','upstox'):
-        return {'ok':False,'error':'Broker must be kite or upstox'}
-    if b=='kite':
-        stop_kite_stream()
-        kite_access_token=''
-        kite_connected=False
-        kite_client=None
-        save_env('KITE_ACCESS_TOKEN','')
-        with lock:
-            market_state.clear()
-            kite_subscribed.clear()
-        provider.update({'mode':'DISCONNECTED','connected':False,'last_update':None,'error':None,'subscribed_instruments':0})
-    else:
-        stop_upstox_stream()
-        upstox_access_token=''
-        upstox_connected=False
-        upstox_profile=None
-        save_env('UPSTOX_ACCESS_TOKEN','')
-        with upstox_lock:
-            upstox_market_state.clear()
-        upstox_provider.update({'mode':'DISCONNECTED','connected':False,'last_update':None,'error':None,'subscribed_instruments':0})
-    return {'ok':True,'broker':b,'connected':False,'message':f'{b.upper()} disconnected'}
-
-# ---------------- Upstox auth/config ----------------
-@app.get('/api/upstox/config')
-def upstox_config():
-    cid=env('UPSTOX_CLIENT_ID')
-    redirect=env('UPSTOX_REDIRECT_URI') or 'http://localhost:8000/api/upstox/callback'
-    return {'configured':bool(cid and env('UPSTOX_CLIENT_SECRET')),'connected':bool(upstox_access_token),
-            'client_id_preview':(cid[:5]+'…'+cid[-3:]) if len(cid)>8 else ('configured' if cid else ''),
-            'redirect_uri':redirect}
-
-@app.post('/api/upstox/config')
-def save_upstox_config(payload:dict=Body(...)):
-    cid=str(payload.get('client_id','')).strip()
-    secret=str(payload.get('client_secret','')).strip()
-    redirect=str(payload.get('redirect_uri','')).strip() or 'http://localhost:8000/api/upstox/callback'
-    if not cid or not secret: return {'saved':False,'error':'Client ID and Client Secret are required'}
-    save_env('UPSTOX_CLIENT_ID',cid); save_env('UPSTOX_CLIENT_SECRET',secret); save_env('UPSTOX_REDIRECT_URI',redirect)
-    return {'saved':True,'client_id_preview':cid[:5]+'…'+cid[-3:],'redirect_uri':redirect}
-
-@app.get('/api/upstox/login')
-def upstox_login():
-    try:
-        u=upstox_login_url()
-        return HTMLResponse(f'<script>location.href={json.dumps(u)}</script><a href="{u}">Continue to Upstox</a>')
-    except Exception as e:
-        return HTMLResponse(f'<h2>Upstox setup error</h2><pre>{html.escape(str(e))}</pre>',status_code=400)
-
-@app.get('/api/upstox/callback')
-def upstox_callback(request:Request):
-    global upstox_access_token, upstox_connected, upstox_profile
-    code=request.query_params.get('code')
-    if not code:
-        return HTMLResponse('<h2>Missing authorization code</h2><p>Start from CONNECT UPSTOX in the terminal.</p>',status_code=400)
-    try:
-        redirect=env('UPSTOX_REDIRECT_URI') or 'http://localhost:8000/api/upstox/callback'
-        r=requests.post('https://api.upstox.com/v2/login/authorization/token',
-                        headers={'accept':'application/json','Content-Type':'application/x-www-form-urlencoded'},
-                        data={'code':code,'client_id':env('UPSTOX_CLIENT_ID'),'client_secret':env('UPSTOX_CLIENT_SECRET'),
-                              'redirect_uri':redirect,'grant_type':'authorization_code'},timeout=15)
-        if not r.ok:
-            raise RuntimeError(r.text)
-        # Upstox Get Token API returns the access_token at the TOP LEVEL
-        # (alongside email, user_id, exchanges, etc.), not under a `data` object.
-        data=r.json() or {}
-        tok=str(data.get('access_token') or '').strip()
-        if not tok:
-            # Keep a useful diagnostic without echoing any secret/token value.
-            keys=', '.join(sorted(str(k) for k in data.keys())) if isinstance(data,dict) else type(data).__name__
-            raise RuntimeError(f'No access_token returned. Upstox response fields: {keys}')
-        upstox_access_token=tok; save_env('UPSTOX_ACCESS_TOKEN',tok); upstox_connected=True
-        upstox_provider.update({'mode':'LIVE','source':'UPSTOX REST API','connected':True,'last_update':iso(),'error':None})
-        if active_broker()=='upstox': threading.Thread(target=start_upstox_stream,daemon=True).start()
-        upstox_profile=data.get('user_id') or data.get('email') or data.get('user_name')
-        return HTMLResponse('<h2>Upstox connected ✓</h2><p>You can return to RioX Terminal.</p><script>setTimeout(()=>location.href="http://localhost:3000",1200)</script>')
-    except Exception as e:
-        upstox_connected=False; upstox_provider.update({'connected':False,'mode':'ERROR','error':str(e)})
-        return HTMLResponse(f'<h2>Upstox connection failed</h2><pre>{html.escape(str(e))}</pre>',status_code=400)
-
-@app.get('/api/upstox/status')
-def upstox_status():
-    global upstox_connected
-    err=upstox_provider.get('error')
-    return {'configured':bool(env('UPSTOX_CLIENT_ID') and env('UPSTOX_CLIENT_SECRET')),
-            'connected':bool(upstox_connected and upstox_access_token),
-            'stream_connected':bool(upstox_provider.get('connected')),
-            'error':err or None,'source':upstox_provider.get('source'),
-            'last_update':upstox_provider.get('last_update')}
-
-@app.get('/api/upstox/profile')
-def upstox_profile_endpoint():
-    try: return {'mode':'LIVE','data':upstox_get('/user/profile')}
-    except Exception as e: return {'mode':'ERROR','error':str(e)}
-
-def upstox_portfolio_live():
-    if not upstox_access_token:
-        return {'mode':'OFFLINE','error':'Upstox is not connected. Click CONNECT UPSTOX first.','broker':'UPSTOX'}
-    errors=[]
-    def get(path):
-        try: return upstox_get(path)
-        except Exception as e: errors.append(str(e)); return None
-    pos=get('/portfolio/short-term-positions') or []
-    hold=get('/portfolio/long-term-holdings') or []
-    funds=get('/user/get-funds-and-margin')
-    ords=get('/order/retrieve-all') or []
-    pos_norm=[]
-    for p in pos:
-        q=float(p.get('quantity') or 0)
-        pos_norm.append({
-            'tradingsymbol':p.get('trading_symbol') or p.get('tradingsymbol') or p.get('symbol') or p.get('instrument_token'),
-            'exchange':p.get('exchange'),
-            'product':p.get('product'),
-            'quantity':q,
-            'average_price':p.get('average_price'),
-            'last_price':p.get('last_price'),
-            'pnl':p.get('pnl',0),
-            'm2m':p.get('pnl',0),
-            'instrument_token':p.get('instrument_token')
-        })
-    hold_norm=[]
-    h_val=h_inv=h_day=0.0
-    for h in hold:
-        q=float(h.get('quantity') or 0)
-        lp=float(h.get('last_price') or 0); ap=float(h.get('average_price') or 0)
-        h_val += q*lp; h_inv += q*ap
-        hp=float(h.get('pnl') or 0); h_day += float(h.get('day_change') or 0)
-        hold_norm.append({'tradingsymbol':h.get('trading_symbol') or h.get('tradingsymbol') or h.get('instrument_token'),
-                          'quantity':q,'t1_quantity':0,'average_price':ap,'last_price':lp,
-                          'pnl':hp,'day_change_percentage':h.get('day_change_percentage',0),
-                          'exchange':h.get('exchange'),'instrument_token':h.get('instrument_token')})
-    open_pos=[p for p in pos_norm if p['quantity']]
-    total_pnl=sum(float(p.get('pnl') or 0) for p in pos_norm)
-    order_status={}
-    for o in ords:
-        s=o.get('status','?'); order_status[s]=order_status.get(s,0)+1
-    mode='PARTIAL' if errors else 'LIVE'
-    return {'mode':mode,'broker':'UPSTOX','errors':errors,'generated_at':iso(),'positions':pos_norm,
-            'open_positions':len(open_pos),'holdings':hold_norm,'orders':ords[::-1][:100],'order_status':order_status,
-            'margins':funds,'funds':funds,'gross_exposure':sum(abs(float(p.get('quantity') or 0)*float(p.get('last_price') or 0)) for p in open_pos),
-            'total_pnl':total_pnl,'day_pnl_positions':total_pnl,'holdings_value':h_val,'holdings_invested':h_inv,
-            'holdings_pnl':h_val-h_inv,'holdings_pnl_pct':(h_val-h_inv)/h_inv*100 if h_inv else 0,'holdings_day_change':h_day}
-
-@app.get('/api/upstox/portfolio')
-def upstox_portfolio():
-    try: return upstox_portfolio_live()
-    except Exception as e: return {'mode':'ERROR','broker':'UPSTOX','error':str(e)}
-
-@app.get('/api/upstox/risk')
-def upstox_risk():
-    p=upstox_portfolio_live()
-    if p.get('mode') not in ('LIVE','PARTIAL'): return {'mode':p.get('mode'),'error':p.get('error'),'metrics':{}}
-    positions=[x for x in p.get('positions',[]) if x.get('quantity')]
-    gross=sum(abs(float(x.get('quantity') or 0)*float(x.get('last_price') or 0)) for x in positions)
-    net=sum(float(x.get('quantity') or 0)*float(x.get('last_price') or 0) for x in positions)
-    long=sum(float(x.get('quantity') or 0)*float(x.get('last_price') or 0) for x in positions if float(x.get('quantity') or 0)>0)
-    short=abs(sum(float(x.get('quantity') or 0)*float(x.get('last_price') or 0) for x in positions if float(x.get('quantity') or 0)<0))
-    top=sorted([{'symbol':x.get('tradingsymbol'),'exposure':abs(float(x.get('quantity') or 0)*float(x.get('last_price') or 0))} for x in positions],key=lambda x:x['exposure'],reverse=True)
-    top10=sum(x['exposure'] for x in top[:10])
-    return {'mode':p.get('mode'),'metrics':{'gross_exposure':gross,'net_exposure':net,'long_exposure':long,'short_exposure':short,
-        'position_count':len(positions),'concentration_top10_pct':top10/gross*100 if gross else 0},
-        'top_positions':top[:10],'note':'Exposure is calculated from Upstox position quantity × last price.'}
+    stop_kite_stream()
+    kite_access_token=''
+    kite_connected=False
+    kite_client=None
+    save_env('KITE_ACCESS_TOKEN','')
+    with lock:
+        market_state.clear()
+        kite_subscribed.clear()
+    provider.update({'mode':'DISCONNECTED','connected':False,'last_update':None,'error':None,'subscribed_instruments':0})
+    return {'ok':True,'broker':'kite','connected':False,'message':'KITE disconnected'}
 
 # ---------------- demo only for disconnected UI ----------------
 DEMO=[
@@ -832,12 +446,6 @@ def tick_age():
     except Exception: return None
 
 def watch_items():
-    if active_broker()=='upstox':
-        out=[]
-        for key,x in list(upstox_market_state.items()):
-            if x.get('last_price') is not None:
-                out.append({'symbol':x.get('tradingsymbol') or key,'value':x['last_price'],'change':x.get('change',0),'change_abs':x.get('change_abs'),'change_pct':x.get('change',0),'kind':'INDEX' if str(x.get('segment','')).endswith('INDEX') else 'STOCK','instrument_token':key,'volume':x.get('volume'),'timestamp':x.get('timestamp')})
-        return out
     out=[]
     for sym in INDEX_WATCH:
         r=kite_by_symbol.get('NSE:'+sym) or kite_by_symbol.get('BSE:'+sym)
@@ -857,23 +465,11 @@ def watch_items():
 
 @app.get('/api/market/status')
 def market_status():
-    st=upstox_provider if active_broker()=='upstox' else provider
-    return {**st,'broker':active_broker(),'loaded_instruments':len(upstox_key_to_meta) if active_broker()=='upstox' else len(kite_all),'subscribed_instruments':st.get('subscribed_instruments',0),'last_tick':last_tick,'tick_age_seconds':tick_age(),'session':market_session()}
+    return {**provider,'broker':'kite','loaded_instruments':len(kite_all),'subscribed_instruments':provider.get('subscribed_instruments',0),'last_tick':last_tick,'tick_age_seconds':tick_age(),'session':market_session()}
 
 @app.get('/api/market/instruments')
 def market_instruments(q:str='', limit:int=100):
     q=q.strip().upper(); limit=max(1,min(limit,300))
-    if active_broker()=='upstox':
-        resolve_upstox_universe(); rows=[]
-        for sym,meta in upstox_instruments.items():
-            name=str(meta.get('name','')).upper()
-            if q and not (sym.startswith(q) or q in sym or q in name): continue
-            groups=[]
-            if sym in NIFTY50_CORE: groups.append('NIFTY 50')
-            if sym in NIFTYBANK_CORE: groups.append('NIFTY BANK')
-            rows.append({'instrument_token':meta.get('instrument_key'),'instrument_key':meta.get('instrument_key'),'exchange':meta.get('exchange'),'tradingsymbol':meta.get('trading_symbol') or sym,'name':meta.get('name'),'segment':meta.get('segment'),'instrument_type':meta.get('instrument_type'),'groups':groups})
-        rows.sort(key=lambda r:(0 if r['tradingsymbol'].upper()==q else 1,r['tradingsymbol']))
-        return {'mode':upstox_provider['mode'],'results':rows[:limit],'matched':len(rows),'loaded_instruments':len(upstox_key_to_meta),'subscribed_instruments':upstox_provider.get('subscribed_instruments',0),'scope':'NIFTY 50 + NIFTY BANK','source':'UPSTOX'}
     ensure_instruments(); scored=[]
     for r in kite_all.values():
         if not is_stock_equity(r): continue
@@ -897,13 +493,6 @@ def market_instruments(q:str='', limit:int=100):
 
 @app.post('/api/market/subscribe')
 def subscribe(payload:dict=Body(...)):
-    if active_broker()=='upstox':
-        keys=[str(x) for x in payload.get('instrument_keys') or payload.get('instrument_tokens') or []][:100]
-        if not upstox_streamer or not upstox_provider.get('connected'): return {'subscribed':False,'error':'Upstox V3 WebSocket is not connected'}
-        try:
-            upstox_streamer.subscribe(keys,'full')
-            return {'subscribed':True,'count':len(keys),'broker':'upstox'}
-        except Exception as e: return {'subscribed':False,'error':str(e)}
     toks=[int(x) for x in payload.get('instrument_tokens',[])][:100]
     if not kite_ticker or not provider['connected']: return {'subscribed':False,'error':'Kite WebSocket is not connected'}
     new=[x for x in toks if x not in kite_subscribed]
@@ -915,19 +504,12 @@ def subscribe(payload:dict=Body(...)):
 
 @app.get('/api/markets')
 def markets():
-    out=watch_items(); st=upstox_provider if active_broker()=='upstox' else provider
-    if out: return {'mode':'LIVE','source':active_source(),'broker':active_broker(),'items':out,'last_update':last_tick,'session':market_session()}
-    return {'mode':st['mode'],'source':st['source'],'broker':active_broker(),'items':[],'last_update':st.get('last_update'),'session':market_session(),'note':f'No live ticks yet. Connect {active_source()} to stream data (no demo values are shown).'}
+    out=watch_items()
+    if out: return {'mode':'LIVE','source':active_source(),'broker':'kite','items':out,'last_update':last_tick,'session':market_session()}
+    return {'mode':provider['mode'],'source':provider['source'],'broker':'kite','items':[],'last_update':provider.get('last_update'),'session':market_session(),'note':f'No live ticks yet. Connect {active_source()} to stream data (no demo values are shown).'}
 
 def find_instrument(symbol):
     u=symbol.upper().strip()
-    if active_broker()=='upstox':
-        resolve_upstox_universe()
-        if u in upstox_instruments: return upstox_instruments[u]
-        row=_upstox_search(u,'INDEX','NSE') or _upstox_search(u,'EQ','NSE')
-        if row:
-            upstox_instruments[u]=row; upstox_key_to_meta[str(row.get('instrument_key'))]=row; return row
-        return None
     ensure_instruments(); return kite_by_symbol.get(u) or kite_by_symbol.get('NSE:'+u) or kite_by_symbol.get('BSE:'+u)
 
 @app.get('/api/quote/{symbol}')
@@ -935,13 +517,6 @@ def quote(symbol:str):
     try:
         r=find_instrument(symbol)
         if not r: return {'mode':'ERROR','error':'Instrument not found'}
-        if active_broker()=='upstox':
-            key=str(r.get('instrument_key')); x=upstox_market_state.get(key)
-            if not x:
-                rr=requests.get('https://api.upstox.com/v3/market-quote/ltp',headers=upstox_headers(),params={'instrument_key':key},timeout=10); rr.raise_for_status(); data=(rr.json().get('data') or {}); raw=data.get(key) or (next(iter(data.values())) if data else {})
-                lp=safe_num(raw.get('last_price')); cp=safe_num(raw.get('ohlc',{}).get('close'))
-                x={'instrument_key':key,'instrument_token':key,'tradingsymbol':r.get('trading_symbol') or symbol,'name':r.get('name'),'exchange':r.get('exchange'),'last_price':lp,'change':pct(lp,cp) if lp is not None and cp else 0,'change_abs':((lp-cp) if lp is not None and cp is not None else None),'change_pct':pct(lp,cp) if lp is not None and cp else 0,'ohlc':raw.get('ohlc') or {'close':cp},'source':'UPSTOX V3 REST'}
-            return {'mode':'LIVE','quote':x,'source':'UPSTOX'}
         x=market_state.get(int(r['instrument_token']))
         if x: return {'mode':'LIVE','quote':{**x,'net_change':x.get('last_price',0)-(x.get('ohlc') or {}).get('close',0) if (x.get('ohlc') or {}).get('close') else None,'52_week_high':None,'52_week_low':None,'source':'KITE WEBSOCKET'}}
         k=instrument_key(r); q=require_kite().quote([k])[k]; q['change']=pct(q.get('last_price'),(q.get('ohlc') or {}).get('close')); q['change_abs']=((q.get('last_price') or 0)-(q.get('ohlc') or {}).get('close')) if (q.get('last_price') is not None and (q.get('ohlc') or {}).get('close') is not None) else None; q['change_pct']=q['change']; return {'mode':'LIVE','quote':q,'source':'KITE'}
@@ -951,41 +526,6 @@ def quote(symbol:str):
 def chart(symbol:str, interval:str='5minute', days:int=5):
     try:
         sec_map={'1second':1,'5second':5,'10second':10,'15second':15,'30second':30}
-        if active_broker()=='upstox':
-            r=find_instrument(symbol)
-            if not r: return {'mode':'ERROR','error':f'Instrument not found: {symbol}. Connect Upstox so instruments can load.','candles':[]}
-            key=str(r.get('instrument_key'))
-            live=upstox_market_state.get(key); live_ltp=safe_num(live.get('last_price')) if live else None
-            if interval in sec_map:
-                candles=_build_second_candles(f'upstox:{key}', sec_map[interval], live_ltp)
-                return {'mode':'LIVE' if candles else 'WAITING','symbol':symbol,'interval':interval,'candles':candles,'live_price':live_ltp,'live_change':live.get('change') if live else None,'source':'UPSTOX LIVE TICKS (SECONDS)','instrument_token':key,'instrument_key':key}
-            nowd=datetime.now(IST).date(); endd=nowd; days=max(1,min(days,3650))
-            mapping={'minute':('minutes','1'),'3minute':('minutes','3'),'5minute':('minutes','5'),'10minute':('minutes','10'),'15minute':('minutes','15'),'30minute':('minutes','30'),'60minute':('hours','1'),'1hour':('hours','1'),'2hour':('hours','2'),'4hour':('hours','4'),'day':('days','1'),'week':('weeks','1'),'month':('months','1')}
-            if interval not in mapping: return {'mode':'ERROR','error':f'Unsupported interval: {interval}'}
-            unit,ival=mapping[interval]
-            # Upstox V3 limits minute/hour history to a month; daily history can go back decades.
-            span=min(days,30) if unit in ('minutes','hours') else days
-            fromd=endd-timedelta(days=span)
-            url=f'https://api.upstox.com/v3/historical-candle/{urlquote(key,safe="")}/{unit}/{ival}/{endd.isoformat()}/{fromd.isoformat()}'
-            rr=requests.get(url,headers=upstox_headers(),timeout=12); rr.raise_for_status(); candles_raw=(rr.json().get('data') or {}).get('candles') or []
-            by_date={}
-            def _ingest_upstox(rows_raw):
-                for c in rows_raw or []:
-                    if len(c)>=6:
-                        dt=str(c[0])
-                        by_date[dt]={'date':dt,'open':safe_num(c[1]),'high':safe_num(c[2]),'low':safe_num(c[3]),'close':safe_num(c[4]),'volume':c[5],'oi':c[6] if len(c)>6 else None}
-            _ingest_upstox(candles_raw)
-            if unit in ('minutes','hours','days'):
-                try:
-                    iurl=f'https://api.upstox.com/v3/historical-candle/intraday/{urlquote(key,safe="")}/{unit}/{ival}'
-                    ir=requests.get(iurl,headers=upstox_headers(),timeout=8)
-                    if ir.ok: _ingest_upstox((ir.json().get('data') or {}).get('candles') or [])
-                except Exception:
-                    pass
-            candles=[by_date[k] for k in sorted(by_date.keys())]
-            if live_ltp is not None and candles:
-                last=dict(candles[-1]); last['close']=live_ltp; last['high']=max(float(last.get('high') or live_ltp),live_ltp); last['low']=min(float(last.get('low') or live_ltp),live_ltp); last['live']=True; candles[-1]=last
-            return {'mode':'LIVE' if candles else 'WAITING','symbol':symbol,'interval':interval,'candles':candles,'live_price':live_ltp,'live_change':live.get('change') if live else None,'source':'UPSTOX V3 HISTORICAL + LIVE','instrument_token':key,'instrument_key':key}
         hour_factors={'1hour':1,'2hour':2,'4hour':4}
         allowed={'minute','3minute','5minute','10minute','15minute','30minute','60minute','1hour','2hour','4hour','day','week','month'} | set(sec_map.keys())
         if interval not in allowed: return {'mode':'ERROR','error':f'Unsupported interval: {interval}'}
@@ -1008,6 +548,28 @@ def chart(symbol:str, interval:str='5minute', days:int=5):
             last=dict(candles[-1]); last['close']=live_ltp; last['high']=max(float(last.get('high') or live_ltp),live_ltp); last['low']=min(float(last.get('low') or live_ltp),live_ltp); last['volume']=live_vol if live_vol is not None else last.get('volume'); last['live']=True; candles[-1]=last
         return {'mode':'LIVE' if candles else ('WAITING' if not kite_access_token else 'PARTIAL'),'symbol':symbol,'interval':interval,'candles':candles,'live_price':live_ltp,'live_change':live.get('change') if live else None,'source':'KITE HISTORICAL + LIVE TICK' if live_ltp is not None else 'KITE HISTORICAL','instrument_token':tok}
     except Exception as e: return {'mode':'ERROR','error':str(e),'symbol':symbol,'candles':[]}
+
+@app.get('/api/charts/batch')
+def charts_batch(symbols:str='', interval:str='5minute', days:int=5):
+    raw_syms=[s.strip().upper() for s in symbols.split(',') if s.strip()]
+    seen=set(); syms=[]
+    for s in raw_syms:
+        if s not in seen:
+            seen.add(s); syms.append(s)
+        if len(syms)>=16: break
+    if not syms:
+        return {'mode':'ERROR','error':'No symbols provided.','items':{}}
+    items={}
+    with ThreadPoolExecutor(max_workers=3) as ex:
+        futs={ex.submit(chart, sym, interval, days): sym for sym in syms}
+        for fut, sym in futs.items():
+            try:
+                items[sym]=fut.result()
+            except Exception as e:
+                items[sym]={'mode':'ERROR','error':str(e),'symbol':sym,'candles':[]}
+    modes=[v.get('mode') for v in items.values() if isinstance(v,dict)]
+    overall='LIVE' if any(m=='LIVE' for m in modes) else ('OFFLINE' if all(m=='OFFLINE' for m in modes) else 'WAITING')
+    return {'mode':overall,'interval':interval,'days':days,'count':len(items),'items':items}
 
 # ---------------- technical analysis + confirmed pattern alerts ----------------
 def _ta_sma(values, period):
@@ -1200,15 +762,9 @@ def add_technical_monitor(payload:dict=Body(...)):
         row=find_instrument(symbol)
         if not row: return {'saved':False,'error':f'Instrument not found for {symbol}. Connect the selected broker first.'}
         # Subscribe to live ticks so the chart endpoint can mark the active candle correctly.
-        if active_broker()=='kite':
-            tok=int(row['instrument_token'])
-            if kite_ticker and provider.get('connected') and tok not in kite_subscribed:
-                kite_ticker.subscribe([tok]); kite_ticker.set_mode(kite_ticker.MODE_QUOTE,[tok]); kite_subscribed.add(tok)
-        else:
-            key=str(row.get('instrument_key'))
-            if upstox_streamer and upstox_provider.get('connected'):
-                try: upstox_streamer.subscribe([key],'full')
-                except Exception: pass
+        tok=int(row['instrument_token'])
+        if kite_ticker and provider.get('connected') and tok not in kite_subscribed:
+            kite_ticker.subscribe([tok]); kite_ticker.set_mode(kite_ticker.MODE_QUOTE,[tok]); kite_subscribed.add(tok)
         with tech_lock:
             existing=next((m for m in technical_monitors if m.get('symbol')==symbol and m.get('interval')==interval),None)
             if existing: return {'saved':True,'monitor':existing,'monitors':technical_monitors,'already_exists':True}
@@ -1245,19 +801,15 @@ def technical_monitor_worker():
     while True:
         try:
             if market_session()=='OPEN':
-                st=upstox_provider if active_broker()=='upstox' else provider
-                if st.get('connected'):
+                if provider.get('connected'):
                     with tech_lock: monitors=[dict(m) for m in technical_monitors if m.get('enabled',True)]
                     for m in monitors[:10]:
                         try:
                             row=find_instrument(m['symbol'])
-                            if row and active_broker()=='kite' and kite_ticker and provider.get('connected'):
+                            if row and kite_ticker and provider.get('connected'):
                                 tok=int(row['instrument_token'])
                                 if tok not in kite_subscribed:
                                     kite_ticker.subscribe([tok]); kite_ticker.set_mode(kite_ticker.MODE_QUOTE,[tok]); kite_subscribed.add(tok)
-                            elif row and active_broker()=='upstox' and upstox_streamer and upstox_provider.get('connected'):
-                                key=str(row.get('instrument_key'))
-                                if key not in upstox_market_state: upstox_streamer.subscribe([key],'full')
                             days=260 if m['interval']=='day' else (30 if m['interval']=='60minute' else 8)
                             build_technical_analysis(m['symbol'],m['interval'],days,True,m.get('created_at'))
                         except Exception as e:
@@ -1295,17 +847,6 @@ def is_stock_equity(row):
     return True
 
 def equity_snapshot(core_only=True):
-    if active_broker()=='upstox':
-        with lock:
-            out=[]
-            for x in upstox_market_state.values():
-                sym=str(x.get('tradingsymbol') or '').upper()
-                if core_only and sym not in CORE_STOCKS: continue
-                if str(x.get('segment',''))!='NSE_EQ': continue
-                ltp=safe_num(x.get('last_price'))
-                if ltp is None or ltp<=0: continue
-                out.append(x)
-            return out
     with lock:
         out=[]
         for x in market_state.values():
@@ -1373,37 +914,9 @@ def get_spot(name):
 
 @app.get('/api/options/{underlying}')
 def options(underlying:str, expiry:str|None=None, strikes:int=12):
-    name=option_name(underlying); strikes=max(3,min(strikes,40)); ck=f'opt:{active_broker()}:{name}:{expiry}:{strikes}'; hit=cache_get(ck)
+    name=option_name(underlying); strikes=max(3,min(strikes,40)); ck=f'opt:kite:{name}:{expiry}:{strikes}'; hit=cache_get(ck)
     if hit: return hit
     try:
-        if active_broker()=='upstox':
-            aliases={'NIFTY':'NIFTY 50','BANKNIFTY':'NIFTY BANK','FINNIFTY':'NIFTY FIN SERVICE','MIDCPNIFTY':'NIFTY MID SELECT'}
-            base=aliases.get(name,name)
-            under=find_instrument(base)
-            if not under: return {'mode':'ERROR','error':f'Upstox underlying not found: {underlying}','underlying':underlying,'expiries':[]}
-            ukey=str(under.get('instrument_key'))
-            contracts=upstox_get('/option/contract',{'instrument_key':ukey}) or []
-            exps=sorted({str(x.get('expiry'))[:10] for x in contracts if x.get('expiry')})
-            if not exps: return {'mode':'ERROR','error':'No active Upstox option expiries found','underlying':underlying,'expiries':[]}
-            expiry=expiry if expiry in exps else exps[0]
-            rr=requests.get(UPSTOX_API+'/option/chain',headers=upstox_headers(),params={'instrument_key':ukey,'expiry_date':expiry},timeout=12); rr.raise_for_status(); data=rr.json().get('data') or []
-            if not data: return {'mode':'ERROR','error':'Upstox returned no option-chain rows','underlying':underlying,'expiry':expiry,'expiries':exps}
-            spot=safe_num(data[0].get('underlying_spot_price'))
-            full=[]
-            for row in data:
-                K=safe_num(row.get('strike_price')); c=row.get('call_options') or {}; put=row.get('put_options') or {}
-                def side(x):
-                    md=x.get('market_data') or {}; g=x.get('option_greeks') or {}
-                    return {'symbol':None,'instrument_key':x.get('instrument_key'),'ltp':safe_num(md.get('ltp')),'change':None,'oi':safe_num(md.get('oi')) or 0,'oi_change_poll':(safe_num(md.get('oi'))-safe_num(md.get('prev_oi')) if md.get('prev_oi') is not None else None),'volume':md.get('volume'),'iv':g.get('iv'),'delta':g.get('delta'),'gamma':g.get('gamma'),'theta':g.get('theta'),'vega':g.get('vega'),'bid':md.get('bid_price'),'ask':md.get('ask_price')}
-                full.append({'strike':K,'call':side(c),'put':side(put)})
-            full=[x for x in full if x['strike'] is not None]; full.sort(key=lambda x:x['strike'])
-            call_oi=sum(x['call']['oi'] for x in full); put_oi=sum(x['put']['oi'] for x in full)
-            mp=None
-            if call_oi or put_oi:
-                mp=min((x['strike'] for x in full),key=lambda s:sum(max(0,s-y['strike'])*y['call']['oi']+max(0,y['strike']-s)*y['put']['oi'] for y in full))
-            atm=min((x['strike'] for x in full),key=lambda k:abs(k-spot)) if spot and full else None
-            i=next((i for i,x in enumerate(full) if x['strike']==atm),len(full)//2); window=full[max(0,i-strikes):i+strikes+1]
-            return cache_put(ck,{'mode':'LIVE','source':'UPSTOX OPTION CHAIN','underlying':underlying,'expiry':expiry,'expiries':exps,'spot':spot,'atm':atm,'atm_iv':next((v for v in [next((x['call']['iv'] for x in full if x['strike']==atm),None),next((x['put']['iv'] for x in full if x['strike']==atm),None)] if v is not None),None),'lot_size':next((x.get('lot_size') for x in contracts if str(x.get('expiry'))[:10]==expiry),None),'pcr':round(put_oi/call_oi,3) if call_oi else None,'total_call_oi':call_oi,'total_put_oi':put_oi,'max_pain':mp,'call_wall':max(full,key=lambda x:x['call']['oi'])['strike'] if call_oi else None,'put_wall':max(full,key=lambda x:x['put']['oi'])['strike'] if put_oi else None,'rows':window,'scope':'Upstox live option chain for the selected expiry'},5)
         if not kite_access_token: return {'mode':'OFFLINE','error':'Kite is not connected. Click CONNECT KITE first.','underlying':underlying,'expiries':[]}
         rows=expiry_rows(underlying)
         if not rows: return {'mode':'ERROR','error':f'No NFO option instruments found for {name}.','underlying':underlying,'expiries':[]}
@@ -1500,44 +1013,6 @@ def _orderflow_queue_prev_oi(tokens):
             time.sleep(0.55)  # one shared worker: conservative historical-endpoint pacing
     threading.Thread(target=worker,daemon=True).start()
 
-def _orderflow_queue_upstox_prev_oi(rows):
-    global upstox_orderflow_prev_oi_worker_running
-    if active_broker()!='upstox' or not upstox_access_token: return
-    with upstox_orderflow_prev_oi_lock:
-        for row in rows:
-            key=str(row.get('instrument_key') or '')
-            tick=upstox_market_state.get(key); session_date=_orderflow_tick_session_date(tick).isoformat()
-            if key in upstox_orderflow_prev_oi and upstox_orderflow_prev_oi[key].get('session_date')!=session_date: upstox_orderflow_prev_oi.pop(key,None)
-            if key and key not in upstox_orderflow_prev_oi: upstox_orderflow_prev_oi_pending.add(key)
-        if upstox_orderflow_prev_oi_worker_running or not upstox_orderflow_prev_oi_pending: return
-        upstox_orderflow_prev_oi_worker_running=True
-    def worker():
-        global upstox_orderflow_prev_oi_worker_running
-        while True:
-            with upstox_orderflow_prev_oi_lock:
-                key=next(iter(upstox_orderflow_prev_oi_pending),None)
-                if key is None:
-                    upstox_orderflow_prev_oi_worker_running=False
-                    return
-            try:
-                session_date=_orderflow_tick_session_date(upstox_market_state.get(key)); start=session_date-timedelta(days=8)
-                url=f"https://api.upstox.com/v3/historical-candle/{urlquote(key,safe='')}/days/1/{session_date.isoformat()}/{start.isoformat()}"
-                rr=requests.get(url,headers=upstox_headers(),timeout=10); rr.raise_for_status()
-                candles=(rr.json().get('data') or {}).get('candles') or []
-                prior=[]
-                for c in candles:
-                    if len(c)<7 or c[6] is None: continue
-                    try: dd=datetime.fromisoformat(str(c[0])[:10]).date()
-                    except Exception: continue
-                    if dd<session_date: prior.append((dd,float(c[6])))
-                if prior: upstox_orderflow_prev_oi[key]={'oi':prior[-1][1],'date':prior[-1][0].isoformat(),'session_date':session_date.isoformat(),'source':'UPSTOX V3 HISTORICAL DAILY OI','at':iso()}
-            except Exception as e:
-                upstox_provider['orderflow_oi_error']=str(e)[:180]
-            finally:
-                with upstox_orderflow_prev_oi_lock: upstox_orderflow_prev_oi_pending.discard(key)
-            time.sleep(0.55)
-    threading.Thread(target=worker,daemon=True).start()
-
 def _orderflow_build_up(price_change,oi_change):
     if price_change is None or oi_change is None: return 'OI PENDING'
     if abs(price_change)<0.02 or abs(oi_change)<1: return 'NEUTRAL'
@@ -1548,17 +1023,6 @@ def _orderflow_build_up(price_change,oi_change):
 
 def _orderflow_universe_rows(universe):
     u=(universe or 'nifty50').lower()
-    if active_broker()=='upstox':
-        resolve_upstox_universe()
-        base=list(upstox_orderflow_futures)
-        rows=[]
-        for r in base:
-            sym=str(r.get('orderflow_symbol') or r.get('underlying_symbol') or r.get('name') or '').upper()
-            if u in ('nifty50','nifty 50') and sym not in NIFTY50_CORE and sym not in ('NIFTY','NIFTY 50'): continue
-            if u in ('banknifty','nifty bank') and sym not in NIFTYBANK_CORE and sym!='BANKNIFTY': continue
-            rows.append({'symbol':sym,'name':r.get('name') or sym,'exchange':'NFO','expiry':str(r.get('expiry') or '')[:10],
-                         'instrument_key':str(r.get('instrument_key')),'tradingsymbol':r.get('trading_symbol'),'lot_size':r.get('lot_size'),'source':'UPSTOX INSTRUMENT MASTER'})
-        return rows
     base=orderflow_kite_futures(); rows=[]
     for r in base:
         sym=r['symbol']
@@ -1569,53 +1033,37 @@ def _orderflow_universe_rows(universe):
 
 @app.get('/api/orderflow/market')
 def orderflow_market(universe:str='nifty50'):
-    ck=f'orderflow:market:{active_broker()}:{universe.lower()}'
+    ck=f'orderflow:market:kite:{universe.lower()}'
     hit=cache_get(ck)
     if hit is not None: return hit
     try:
         contracts=_orderflow_universe_rows(universe)
         rows=[]; missing=[]
-        if active_broker()=='kite':
-            toks=[int(r['instrument_token']) for r in contracts]
-            _orderflow_queue_prev_oi(toks[:250])
-            for r in contracts:
-                tick=market_state.get(int(r['instrument_token']))
-                if not tick or tick.get('last_price') is None:
-                    missing.append(r['symbol']); continue
-                prev=orderflow_prev_oi.get(int(r['instrument_token']))
-                ltp=safe_num(tick.get('last_price')); close=safe_num((tick.get('ohlc') or {}).get('close'))
-                chg=((ltp-close)/close*100) if ltp is not None and close else None
-                oi=safe_num(tick.get('oi')); poi=safe_num(prev.get('oi')) if prev else None
-                d_oi=(oi-poi) if oi is not None and poi is not None else None
-                rows.append({**r,'ltp':ltp,'prev_close':close,'price_change_pct':chg,'price_change_abs':(ltp-close) if ltp is not None and close is not None else None,
-                             'oi':oi,'prev_oi':poi,'oi_change':d_oi,'oi_change_pct':(d_oi/poi*100) if d_oi is not None and poi else None,
-                             'build_up':_orderflow_build_up(chg,d_oi),'timestamp':tick.get('timestamp'),'mode':'LIVE','source':'KITE FULL-MODE WEBSOCKET'})
-        else:
-            _orderflow_queue_upstox_prev_oi(contracts)
-            for r in contracts:
-                key=str(r.get('instrument_key')); tick=upstox_market_state.get(key)
-                if not tick or tick.get('last_price') is None:
-                    missing.append(r['symbol']); continue
-                ltp=safe_num(tick.get('last_price')); close=safe_num((tick.get('ohlc') or {}).get('close')); oi=safe_num(tick.get('oi'))
-                chg=((ltp-close)/close*100) if ltp is not None and close else None
-                prev=upstox_orderflow_prev_oi.get(key); poi=safe_num(prev.get('oi')) if prev else None
-                d_oi=(oi-poi) if oi is not None and poi is not None else None
-                rows.append({**r,'ltp':ltp,'prev_close':close,'price_change_pct':chg,'price_change_abs':(ltp-close) if ltp is not None and close is not None else None,
-                             'oi':oi,'prev_oi':poi,'oi_change':d_oi,'oi_change_pct':(d_oi/poi*100) if d_oi is not None and poi else None,
-                             'build_up':_orderflow_build_up(chg,d_oi),'timestamp':tick.get('timestamp'),
-                             'mode':'LIVE','source':'UPSTOX V3 WEBSOCKET'})
+        toks=[int(r['instrument_token']) for r in contracts]
+        _orderflow_queue_prev_oi(toks[:250])
+        for r in contracts:
+            tick=market_state.get(int(r['instrument_token']))
+            if not tick or tick.get('last_price') is None:
+                missing.append(r['symbol']); continue
+            prev=orderflow_prev_oi.get(int(r['instrument_token']))
+            ltp=safe_num(tick.get('last_price')); close=safe_num((tick.get('ohlc') or {}).get('close'))
+            chg=((ltp-close)/close*100) if ltp is not None and close else None
+            oi=safe_num(tick.get('oi')); poi=safe_num(prev.get('oi')) if prev else None
+            d_oi=(oi-poi) if oi is not None and poi is not None else None
+            rows.append({**r,'ltp':ltp,'prev_close':close,'price_change_pct':chg,'price_change_abs':(ltp-close) if ltp is not None and close is not None else None,
+                         'oi':oi,'prev_oi':poi,'oi_change':d_oi,'oi_change_pct':(d_oi/poi*100) if d_oi is not None and poi else None,
+                         'build_up':_orderflow_build_up(chg,d_oi),'timestamp':tick.get('timestamp'),'mode':'LIVE','source':'KITE FULL-MODE WEBSOCKET'})
         rows.sort(key=lambda x:(x.get('price_change_pct') is None, -(x.get('price_change_pct') or 0)))
         up=sum(1 for x in rows if (x.get('price_change_pct') or 0)>0.02); down=sum(1 for x in rows if (x.get('price_change_pct') or 0)<-0.02); flat=len(rows)-up-down
         buildup={k:sum(1 for x in rows if x.get('build_up')==k) for k in ('LONG BUILD-UP','SHORT COVERING','SHORT BUILD-UP','LONG UNWINDING','OI PENDING','NEUTRAL')}
-        st=upstox_provider if active_broker()=='upstox' else provider
-        result={'mode':'LIVE' if rows else 'WAITING','broker':active_broker(),'source':active_source()+' FUTURES WEBSOCKET','generated_at':iso(),'session':market_session(),
+        result={'mode':'LIVE' if rows else 'WAITING','broker':'kite','source':active_source()+' FUTURES WEBSOCKET','generated_at':iso(),'session':market_session(),
                 'universe':universe,'total_contracts':len(contracts),'received':len(rows),'missing_ticks':len(missing),'missing_symbols':missing[:30],
                 'breadth':{'up':up,'down':down,'flat':flat},'buildup':buildup,'rows':rows,
                 'note':'Build-up requires current futures OI and the previous completed session OI. Until both are available it is labelled OI PENDING; no synthetic OI is generated.',
-                'stream_connected':bool(st.get('connected'))}
+                'stream_connected':bool(provider.get('connected'))}
         return cache_put(ck,result,3)
     except Exception as e:
-        return {'mode':'ERROR','broker':active_broker(),'source':active_source(),'error':str(e),'rows':[]}
+        return {'mode':'ERROR','broker':'kite','source':active_source(),'error':str(e),'rows':[]}
 
 @app.get('/api/orderflow/detail/{symbol}')
 def orderflow_detail(symbol:str, days:int=2):
@@ -1623,39 +1071,24 @@ def orderflow_detail(symbol:str, days:int=2):
     row=next((x for x in contracts if str(x.get('symbol')).upper()==sym),None)
     if not row: return {'mode':'ERROR','error':f'No active futures contract found for {sym}','symbol':sym}
     try:
-        if active_broker()=='kite':
-            tok=int(row['instrument_token']); tick=market_state.get(tok) or {}
-            _orderflow_queue_prev_oi([tok])
-            if not tick and kite_access_token:
-                q=require_kite().quote([instrument_key(kite_all[tok])]); tick=q.get(instrument_key(kite_all[tok]),{})
-            end=datetime.now(IST); start=end-timedelta(days=days+2)
-            candles=require_kite().historical_data(tok,start,end,'5minute',continuous=False,oi=True) or []
-            candles=[{'date':str(c.get('date').isoformat() if hasattr(c.get('date'),'isoformat') else c.get('date')),'open':safe_num(c.get('open')),'high':safe_num(c.get('high')),'low':safe_num(c.get('low')),'close':safe_num(c.get('close')),'volume':c.get('volume'),'oi':safe_num(c.get('oi'))} for c in candles]
-            oi_prev=orderflow_prev_oi.get(tok); current_oi=safe_num(tick.get('oi')); d_oi=(current_oi-float(oi_prev['oi'])) if current_oi is not None and oi_prev else None
-            ltp=safe_num(tick.get('last_price')); prev_close=safe_num((tick.get('ohlc') or {}).get('close')); pchg=((ltp-prev_close)/prev_close*100) if ltp is not None and prev_close else None
-            build=_orderflow_build_up(pchg,d_oi)
-        else:
-            key=str(row.get('instrument_key')); _orderflow_queue_upstox_prev_oi([row]); tick=upstox_market_state.get(key) or {}; ltp=safe_num(tick.get('last_price')); prev_close=safe_num((tick.get('ohlc') or {}).get('close')); pchg=((ltp-prev_close)/prev_close*100) if ltp is not None and prev_close else None
-            candles=[]; current_oi=safe_num(tick.get('oi')); oi_prev=upstox_orderflow_prev_oi.get(key); poi=safe_num(oi_prev.get('oi')) if oi_prev else None; d_oi=(current_oi-poi) if current_oi is not None and poi is not None else None; build=_orderflow_build_up(pchg,d_oi)
-            try:
-                unit='minutes'; interval='5'; today=datetime.now(IST).date(); fr=today-timedelta(days=days+2)
-                url=f"https://api.upstox.com/v3/historical-candle/{urlquote(key,safe='')}/{unit}/{interval}/{today.isoformat()}/{fr.isoformat()}"
-                rr=requests.get(url,headers=upstox_headers(),timeout=12); rr.raise_for_status()
-                for c in (rr.json().get('data') or {}).get('candles') or []:
-                    candles.append({'date':str(c[0]),'open':safe_num(c[1]),'high':safe_num(c[2]),'low':safe_num(c[3]),'close':safe_num(c[4]),'volume':c[5] if len(c)>5 else None,'oi':safe_num(c[6]) if len(c)>6 else None})
-            except Exception as e: pass
+        tok=int(row['instrument_token']); tick=market_state.get(tok) or {}
+        _orderflow_queue_prev_oi([tok])
+        if not tick and kite_access_token:
+            q=require_kite().quote([instrument_key(kite_all[tok])]); tick=q.get(instrument_key(kite_all[tok]),{})
+        end=datetime.now(IST); start=end-timedelta(days=days+2)
+        candles=require_kite().historical_data(tok,start,end,'5minute',continuous=False,oi=True) or []
+        candles=[{'date':str(c.get('date').isoformat() if hasattr(c.get('date'),'isoformat') else c.get('date')),'open':safe_num(c.get('open')),'high':safe_num(c.get('high')),'low':safe_num(c.get('low')),'close':safe_num(c.get('close')),'volume':c.get('volume'),'oi':safe_num(c.get('oi'))} for c in candles]
+        oi_prev=orderflow_prev_oi.get(tok); current_oi=safe_num(tick.get('oi')); d_oi=(current_oi-float(oi_prev['oi'])) if current_oi is not None and oi_prev else None
+        ltp=safe_num(tick.get('last_price')); prev_close=safe_num((tick.get('ohlc') or {}).get('close')); pchg=((ltp-prev_close)/prev_close*100) if ltp is not None and prev_close else None
+        build=_orderflow_build_up(pchg,d_oi)
         try:
             opt=options(sym,strikes=10)
             if opt.get('mode')!='LIVE': opt=None
         except Exception: opt=None
         spot_symbol=ORDERFLOW_INDEX_ALIASES.get(sym,sym)
         spot_tick=None
-        if active_broker()=='kite':
-            sr=kite_by_symbol.get('NSE:'+spot_symbol)
-            if sr: spot_tick=market_state.get(int(sr['instrument_token']))
-        else:
-            sr=upstox_instruments.get(spot_symbol) or upstox_instruments.get(sym)
-            if sr: spot_tick=upstox_market_state.get(str(sr.get('instrument_key')))
+        sr=kite_by_symbol.get('NSE:'+spot_symbol)
+        if sr: spot_tick=market_state.get(int(sr['instrument_token']))
         spot_change=safe_num(spot_tick.get('change')) if spot_tick else None
         recent=[c for c in candles if c.get('close') is not None]
         last_hour=None
@@ -1701,20 +1134,6 @@ def yahoo_quote(symbol):
 
 @app.get('/api/global-markets')
 def global_markets():
-    if active_broker()=='upstox':
-        load_upstox_global_instruments()
-        wanted=['S&P 500','NASDAQ','DOW JONES','NIKKEI 225','HANG SENG','FTSE 100','DAX','EURO STOXX 50','GOLD','OIL (BRENT)','OIL (WTI)','USD INR','BITCOIN']
-        rows=[]
-        for label in wanted:
-            cand=next((r for n,r in upstox_global_instruments.items() if label.upper() in n or n in label.upper()),None)
-            if not cand: continue
-            key=str(cand.get('instrument_key')); x=upstox_market_state.get(key)
-            if not x:
-                try:
-                    rr=requests.get('https://api.upstox.com/v3/market-quote/ltp',headers=upstox_headers(),params={'instrument_key':key},timeout=8); data=(rr.json().get('data') or {}); raw=data.get(key) or (next(iter(data.values())) if data else {}); lp=safe_num(raw.get('last_price')); cp=safe_num(raw.get('ohlc',{}).get('close')); x={'last_price':lp,'change':pct(lp,cp) if lp is not None and cp else 0}
-                except Exception: x={'last_price':None,'change':None}
-            rows.append({'name':label,'symbol':cand.get('trading_symbol'),'value':x.get('last_price'),'change':x.get('change'),'timestamp':iso(),'source':'UPSTOX GLOBAL INSTRUMENTS'})
-        return {'mode':'LIVE' if any(x.get('value') is not None for x in rows) else 'NO_FEED','generated_at':iso(),'rows':rows,'note':'Global reference feed sourced from Upstox Global Instruments while Upstox is the active broker.'}
     pairs=list(GLOBAL_SYMBOLS.items())
     with ThreadPoolExecutor(max_workers=min(8,len(pairs))) as ex:
         vals=list(ex.map(lambda p:yahoo_quote(p[1]) | {'name':p[0]}, pairs))
@@ -3231,8 +2650,7 @@ async def market_ws(ws:WebSocket):
     await ws.accept(); ws_clients.add(ws)
     try:
         while True:
-            st=upstox_provider if active_broker()=='upstox' else provider
-            await ws.send_text(json.dumps({'mode':st['mode'],'source':st['source'],'session':market_session(),'items':watch_items(),'last_update':st.get('last_update')},default=str))
+            await ws.send_text(json.dumps({'mode':provider['mode'],'source':provider['source'],'session':market_session(),'items':watch_items(),'last_update':provider.get('last_update')},default=str))
             # Push the latest Kite snapshot frequently. The browser uses this
             # stream for displayed prices; slower REST endpoints remain for
             # heavier analytics/options/news data.
@@ -3242,11 +2660,9 @@ async def market_ws(ws:WebSocket):
 
 @app.on_event('startup')
 def startup():
-    global kite_access_token,kite_connected,upstox_access_token,upstox_connected,technical_monitor_worker_started
-    kite_access_token=env('KITE_ACCESS_TOKEN'); upstox_access_token=env('UPSTOX_ACCESS_TOKEN'); upstox_connected=bool(upstox_access_token)
-    if active_broker()=='upstox':
-        if upstox_access_token: threading.Thread(target=start_upstox_stream,daemon=True).start()
-    elif kite_access_token and env('KITE_API_KEY'):
+    global kite_access_token,kite_connected,technical_monitor_worker_started
+    kite_access_token=env('KITE_ACCESS_TOKEN')
+    if kite_access_token and env('KITE_API_KEY'):
         kite_connected=True; threading.Thread(target=start_kite_stream,daemon=True).start()
     if not technical_monitor_worker_started:
         technical_monitor_worker_started=True

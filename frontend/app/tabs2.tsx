@@ -151,21 +151,18 @@ export function AIBrain(){
 
 /* ================= PORTFOLIO ================= */
 export function Portfolio({connect}:{connect:()=>void}){
-  const [broker,setBroker]=useState<'kite'|'upstox'>(()=>typeof window!=='undefined'&&localStorage.getItem('amt_active_broker')==='upstox'?'upstox':'kite');
-  useEffect(()=>{const h=(e:any)=>setBroker(e.detail==='upstox'?'upstox':'kite');window.addEventListener('amt-broker-changed',h);return()=>window.removeEventListener('amt-broker-changed',h)},[]);
-  const {data:d,error}=useApi(broker==='kite'?'/api/portfolio':'/api/upstox/portfolio',5000);
-  const risk=useApi(broker==='kite'?'/api/portfolio/risk':'/api/upstox/risk',10000);
+  const {data:d,error}=useApi('/api/portfolio',5000);
+  const risk=useApi('/api/portfolio/risk',10000);
   const [view,setView]=useState<'positions'|'holdings'|'orders'|'funds'|'risk'>('positions');
   if(!d) return error?<Problem error={error}/>:<Loading what="portfolio"/>;
   const offline=d.mode==='OFFLINE'||d.mode==='ERROR';
   const pos:any[]=d.positions||[],hold:any[]=d.holdings||[],ords:any[]=d.orders||[];
   const eq=d.margins?.equity,com=d.margins?.commodity;
-  const connectCurrent=connect;
-  const brokerName=broker==='kite'?'Kite / Zerodha':'Upstox';
+  const brokerName='Kite / Zerodha';
   return <div className="stack">
-    <Panel title="Portfolio" right={<div className="portfolio-head-tools"><Badge mode={d.mode}/><span className="active-broker-pill">{broker==='kite'?'KITE / ZERODHA':'UPSTOX'}</span></div>}>
+    <Panel title="Portfolio" right={<div className="portfolio-head-tools"><Badge mode={d.mode}/><span className="active-broker-pill">KITE / ZERODHA</span></div>}>
       <Problem error={(d.errors||[]).join(' · ')||d.error}/>
-      {offline?<div className="portfolio-connect"><div><b>{brokerName} is not connected</b><small>Connect this broker to load live positions, holdings, funds and orders.</small></div><button className="btn primary" onClick={connectCurrent}>Connect {broker==='kite'?'Kite':'Upstox'}</button></div>:
+      {offline?<div className="portfolio-connect"><div><b>{brokerName} is not connected</b><small>Connect Kite to load live positions, holdings, funds and orders.</small></div><button className="btn primary" onClick={connect}>Connect Kite</button></div>:
       <div className="stats6">
         <Stat label="Open P&L" value={inr(d.total_pnl)} tone={dir(d.total_pnl)} sub="Broker reported"/>
         <Stat label="Day P&L (positions)" value={inr(d.day_pnl_positions)} tone={dir(d.day_pnl_positions)}/>
@@ -180,10 +177,9 @@ export function Portfolio({connect}:{connect:()=>void}){
     {view==='holdings'&&<Panel title={`${brokerName} Holdings`}>{hold.length?<div className="scroll-x"><table className="tbl"><thead><tr><th>Symbol</th><th>Qty</th><th>Avg</th><th>LTP</th><th>Value</th><th>Day</th><th>P&L</th></tr></thead><tbody>{hold.map((h,i)=>{const q=(h.quantity||0)+(h.t1_quantity||0);return <tr key={i}><td><b>{h.tradingsymbol}</b></td><td>{q}</td><td>{num(h.average_price)}</td><td>{num(h.last_price)}</td><td>{inr(q*h.last_price)}</td><td className={dir(h.day_change_percentage)}>{pct(h.day_change_percentage)}</td><td className={dir(h.pnl)}>{signed(h.pnl)}</td></tr>})}</tbody></table></div>:<Empty>No holdings.</Empty>}</Panel>}
     {view==='orders'&&<Panel title="Orders today" right={Object.entries(d.order_status||{}).map(([k,v])=>`${k} ${v}`).join(' · ')}>{ords.length?<div className="scroll-x"><table className="tbl"><thead><tr><th>Time</th><th>Symbol</th><th>Side</th><th>Qty</th><th>Price</th><th>Type</th><th>Status</th></tr></thead><tbody>{ords.map((o,i)=><tr key={i}><td>{String(o.order_timestamp||o.order_timestamp||'').slice(11,19)}</td><td><b>{o.tradingsymbol||o.trading_symbol}</b></td><td className={o.transaction_type==='BUY'?'up':'down'}>{o.transaction_type}</td><td>{o.filled_quantity||o.filled_quantity===0?`${o.filled_quantity}/${o.quantity}`:o.quantity}</td><td>{num(o.average_price||o.price)}</td><td>{o.order_type}</td><td title={o.status_message||''}>{o.status}</td></tr>)}</tbody></table></div>:<Empty>No orders today.</Empty>}</Panel>}
     {view==='risk'&&<Panel title={`${brokerName} risk`} right={<Badge mode={risk.data?.mode||'WAITING'}/>}><Problem error={risk.data?.error||risk.error}/>{risk.data?.metrics&&<><div className="stats6"><Stat label="Gross exposure" value={inr(risk.data.metrics.gross_exposure)}/><Stat label="Net exposure" value={inr(risk.data.metrics.net_exposure)}/><Stat label="Long" value={inr(risk.data.metrics.long_exposure)}/><Stat label="Short" value={inr(risk.data.metrics.short_exposure)}/><Stat label="Positions" value={risk.data.metrics.position_count}/><Stat label="Top-10 concentration" value={pct(risk.data.metrics.concentration_top10_pct)}/></div><div className="scroll-x"><table className="tbl"><thead><tr><th>Symbol</th><th>Exposure</th></tr></thead><tbody>{(risk.data.top_positions||[]).map((x:any)=><tr key={x.symbol}><td>{x.symbol}</td><td>{inr(x.exposure)}</td></tr>)}</tbody></table></div><small className="muted">{risk.data.note}</small></>}</Panel>}
-    {view==='funds'&&<div className="grid3">{broker==='kite'?(
-      [['Equity',eq],['Commodity',com]].map(([t,m]:any)=><Panel key={t} title={t}>{m?<><Kv k="Net" v={inr(m.net)}/><Kv k="Cash available" v={inr(m.available?.cash)}/><Kv k="Live balance" v={inr(m.available?.live_balance)}/><Kv k="Opening balance" v={inr(m.available?.opening_balance)}/><Kv k="Used (debits)" v={inr(m.utilised?.debits)}/><Kv k="SPAN" v={inr(m.utilised?.span)}/><Kv k="Exposure" v={inr(m.utilised?.exposure)}/><Kv k="Option premium" v={inr(m.utilised?.option_premium)}/></>:<Empty>Not available.</Empty>}</Panel>)
-    )
-    :<Panel title="Upstox funds"><pre className="raw-json">{JSON.stringify(d.funds,null,2)}</pre></Panel>}</div>}
+    {view==='funds'&&<div className="grid3">
+      {[['Equity',eq],['Commodity',com]].map(([t,m]:any)=><Panel key={t} title={t}>{m?<><Kv k="Net" v={inr(m.net)}/><Kv k="Cash available" v={inr(m.available?.cash)}/><Kv k="Live balance" v={inr(m.available?.live_balance)}/><Kv k="Opening balance" v={inr(m.available?.opening_balance)}/><Kv k="Used (debits)" v={inr(m.utilised?.debits)}/><Kv k="SPAN" v={inr(m.utilised?.span)}/><Kv k="Exposure" v={inr(m.utilised?.exposure)}/><Kv k="Option premium" v={inr(m.utilised?.option_premium)}/></>:<Empty>Not available.</Empty>}</Panel>)}
+    </div>}
     </>}
   </div>;
 }

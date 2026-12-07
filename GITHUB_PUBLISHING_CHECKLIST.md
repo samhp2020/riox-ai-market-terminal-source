@@ -3,8 +3,7 @@
 ## Prepared in this package
 
 - [x] Windows installation guide added.
-- [x] Kite documented as the default broker.
-- [x] Optional Upstox integration documented as retained.
+- [x] Kite configured as the sole broker (Upstox removed).
 - [x] `.gitignore` strengthened for secrets, local databases, caches, and build output.
 - [x] Python bytecode/cache folders excluded from the distribution.
 - [x] `backend/.env.example` retained as a placeholder template.
